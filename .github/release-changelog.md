@@ -1,0 +1,9 @@
+- Added **NoMount Suite (NMS)** hookless metamodule support built into the kernel (dormant until `00_NoMount-Module-vX.Y.Z.zip` is installed)
+- Added **BORE CPU scheduler** and **ADIOS I/O scheduler** (switchable at runtime via `/sys/block/<dev>/queue/scheduler`)
+- Added **20 critical upstream CVE backports** for `android14-6.1`
+- Added **SUSFS v2.4.0** support via `Bouteillepleine/kernel_patches` (`susfs_ref=auto`, CFI SELinux symbol fix, seccomp filter preservation)
+- Enabled **MLGO** register allocation on OnePlus 12 (`6.1`) using **Clang 19.1.2**
+- Added **KMI ABI check** against stock `abi.stg` and OPlus duplicate export / `task_struct` KABI fixes
+- Added **stock `/proc/config.gz` spoofing** (`spoof_config_gz`, auto-enabled when Droidspaces is active)
+- Added optional **Re-Kernel KSU module** (`rekernel_module`) and Android 16 `6.1.157` target (`OP12-6.1.157`)
+- Preserved all OnePlus 12 features: ColorOS 17 (`OP12-A17`), A14-A16 support, Faster SDP Charging (`900 mA`), ThinLTO, BBG, BBRv3, TTL, IP Set, IPv6 NAT, Unicode fix, Droidspaces, and NTSync

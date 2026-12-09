@@ -31,7 +31,7 @@ You flash this kernel at your own risk.
 | OS version | Kernel version(s) | Source tree |
 |---|---|---|
 | Android 17 | `android14-6.1.157` | [Enawba/android_kernel_common_oneplus_sm8650](https://github.com/Enawba/android_kernel_common_oneplus_sm8650/tree/oneplus/sm8650_c_17.0.0_oneplus12) (6.1.141 to 6.1.157, `android14-6.1-2025-12_r24` merge) |
-| Android 16 | `android14-6.1.141`, `android14-6.1.118` | `OnePlusOSS/android_kernel_common_oneplus_sm8650` |
+| Android 16 | `android14-6.1.157`, `android14-6.1.141`, `android14-6.1.118` | `OnePlusOSS/android_kernel_common_oneplus_sm8650` |
 | Android 15 | `android14-6.1.118`, `android14-6.1.75` | `OnePlusOSS/android_kernel_common_oneplus_sm8650` |
 | Android 14 | `android14-6.1.57` | `OnePlusOSS/android_kernel_common_oneplus_sm8650` |
 
@@ -39,14 +39,21 @@ Check that your running kernel (`uname -r`) matches the ZIP version before flash
 
 ## Features
 
-- KernelSU / KernelSU Next root, compatible with the WildKSU manager
-- SUSFS (`susfs4ksu`): mount, path, kstat, uname, cmdline and memory-map hiding, plus ADB JDWP socket hiding
+- KernelSU Next root, compatible with the attached KernelSU Next / spoofed manager APK
+- **NoMount Suite (NMS)** hookless support built in (stays dormant unless you install `00_NoMount-Module-vX.Y.Z.zip`)
+- **SUSFS v2.4.0** (`susfs4ksu`): mount, path, kstat, uname, cmdline and memory-map hiding, plus ADB JDWP socket hiding
+- **BORE CPU scheduler** (Burst-Oriented Response Enhancer)
+- **ADIOS I/O scheduler** (Adaptive Deadline I/O Scheduler; switch back to `mq-deadline` at runtime via `/sys/block/<dev>/queue/scheduler`)
+- **Critical CVE backports** (20 upstream CVE fixes for `android14-6.1`)
+- **KMI check vs stock** (compares exported symbol CRCs against the GKI ABI)
+- **MLGO** (`-mllvm -regalloc-enable-advisor=release`) enabled via Clang 19.1.2
+- **Stock `/proc/config.gz` spoofing** (`spoof_config_gz`, automatically enabled when Droidspaces is active)
+- **Re-Kernel KSU module** (optional `rekernel_module` build input for NoActive / Freezeit)
 - Baseband Guard (BBG): LSM that protects critical partitions
 - BBRv1 and BBRv3 TCP congestion control
 - CAKE and PIE qdiscs
 - ThinLTO
-- MLGO (`-mllvm -regalloc-enable-advisor=release`), only when the toolchain Clang supports it. The stock OP12 Clang `r487747c` does not.
-- Memory, I/O, CPU scheduler and network tuning patches
+- Memory, I/O, CPU scheduler and network tuning patches (`opt`)
 - TTL / HL target support
 - IP set and IPv6 NAT
 - tmpfs xattr and POSIX ACL (for meta-modules and Mountify)
@@ -93,14 +100,19 @@ State is stored on the [`monitor-state`](https://github.com/Enawba/OnePlus12_Ker
 
 ## Credits
 
-Based on [WildKernels/OnePlus_KernelSU_SUSFS](https://github.com/WildKernels/OnePlus_KernelSU_SUSFS) by fatalcoder524 and contributors.
+Based on [WildKernels/OnePlus_KernelSU_SUSFS](https://github.com/WildKernels/OnePlus_KernelSU_SUSFS) by fatalcoder524 and [Bouteillepleine/OnePlus-KsuNext_NMS](https://github.com/Bouteillepleine/OnePlus-KsuNext_NMS) by Bouteillepleine.
 
 - [WildKernels kernel patches](https://github.com/WildKernels/kernel_patches)
+- [Bouteillepleine kernel patches](https://github.com/Bouteillepleine/kernel_patches) & [Clang 19.1.2](https://github.com/Bouteillepleine/Clang)
+- [NoMount Suite](https://github.com/Bouteillepleine/NoMount-Suite) by Bouteillepleine & Contributors
 - [KernelSU](https://github.com/tiann/KernelSU) by tiann
 - [KernelSU Next](https://github.com/KernelSU-Next/KernelSU-Next) by rifsxd
 - [Magic-KSU](https://github.com/5ec1cff/KernelSU) by 5ec1cff
 - [SUSFS](https://gitlab.com/simonpunk/susfs4ksu) by simonpunk
 - [SUSFS module](https://github.com/sidex15/ksu_module_susfs) by sidex15
+- [BORE Scheduler](https://github.com/firelzrd/bore-scheduler) by firelzrd
+- [ADIOS I/O Scheduler](https://github.com/firelzrd/adios) by firelzrd
+- [Re-Kernel](https://github.com/Sakion-Team/Re-Kernel) by Sakion-Team
 - [AnyKernel3](https://github.com/osm0sis/AnyKernel3) by osm0sis
 - [Baseband Guard](https://github.com/vc-teahouse/Baseband-guard) by vc-teahouse
 - [Droidspaces](https://github.com/ravindu644/Droidspaces-OSS) by ravindu644

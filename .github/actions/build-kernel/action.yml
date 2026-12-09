@@ -1,5 +1,4 @@
 name: 'Build OnePlus Kernel with KernelSU Next'
-description: build kernels
 
 inputs:
   op_config_json:
@@ -12,19 +11,13 @@ inputs:
     type: choice
     options:
       - KSUN
-      - KSU
   ksu_branch_or_hash:
     description: 'KSU branch or commit hash (empty = auto-detect by ksu_type)'
     required: false
     type: string
     default: ""
-  susfs_commit_hash_or_branch:
-    description: 'SUSFS branch or commit hash (empty = auto-detect by kernel version)'
-    required: false
-    type: string
-    default: ""
   build_timestamp:
-    description: 'Custom kernel build timestamp shown in uname -a (e.g. "Tue Feb 10 10:01:02 UTC 2026"). Leave empty to use the current build time.'
+    description: 'Custom kernel build timestamp shown in uname -a (e.g. "Fri Dec 5 02:05:55 UTC 2025"). Leave empty to use the current build time.'
     required: false
     type: string
     default: ''
@@ -33,8 +26,13 @@ inputs:
     required: false
     type: string
     default: O2
-  mlgo:
-    description: 'Do you want to enable mlgo? [Machine Learning Guided Optimization]'
+  enable_mlgo:
+    description: 'MLGO: ML-guided register allocation (the AOT eviction model inside AOSP clang). ON by default.'
+    required: false
+    type: boolean
+    default: true
+  enable_afdo:
+    description: 'AutoFDO: profile-guided codegen from the AOSP profile shipped in the tree. ON by default.'
     required: false
     type: boolean
     default: true
@@ -48,6 +46,46 @@ inputs:
     required: false
     type: boolean
     default: false
+  rekernel_module:
+    description: 'Also build the Re-Kernel KSU module zip for each device'
+    required: false
+    type: boolean
+    default: false
+  enable_adios:
+    description: 'Enable ADIOS I/O scheduler support (5.10/5.15/6.1/6.6/6.12/6.18 kernels)'
+    required: false
+    type: boolean
+    default: true
+  enable_bore:
+    description: 'Apply the KMI-safe BORE scheduler (6.18/6.12/6.6/6.1/5.15/5.10). ON by default.'
+    required: false
+    type: boolean
+    default: true
+  bore_default_on:
+    description: 'Start BORE active (sched_bore=1). ON by default.'
+    required: false
+    type: boolean
+    default: true
+  susfs_ref:
+    description: 'simonpunk/susfs4ksu ref to patch SUSFS into the kernel from. auto = the gki-<android>-<kernel> branch of each device (6.18: gki-android16-6.12), a branch/tag/40-char SHA pins it, empty = build without SUSFS. It goes in AFTER the NoMount stack; hunks that no longer fit are re-anchored by kernel_patches/scripts/susfs_patch_surgery.py and the NoMount verifier runs again afterwards.'
+    required: false
+    type: string
+    default: auto
+  nomount_ref:
+    description: 'NoMount-Suite branch/ref to source the Prism engine src + patches from (default main; set a branch to validate it before it is released). The engine ships inside the Suite repo, under hookless/.'
+    required: false
+    type: string
+    default: main
+  patches_ref:
+    description: 'kernel_patches branch/ref to source the _ghost/_hook/_pathhide cloaks and the apply script from (default main; set a test branch to validate before merge)'
+    required: false
+    type: string
+    default: main
+  spoof_config_gz:
+    description: 'Report a stock config at /proc/config.gz instead of the real build config. config = honour each device config stock_config key, on = force for every device built, off = never.'
+    required: false
+    type: string
+    default: config
   github_token:
     description: 'GitHub Token'
     required: true
@@ -56,21 +94,12 @@ outputs:
   kernel_version:
     description: 'Full kernel version string'
     value: ${{ steps.save_metadata.outputs.kernel_version }}
-  kernel_uname:
-    description: 'Short kernel uname -r string (e.g. 6.1.157-android14-OP12-SUSFS)'
-    value: ${{ steps.collect_stats.outputs.kernel_uname }}
-  mlgo_applied:
-    description: 'true if the MLGO regalloc advisor flag was accepted by clang and used for the build'
-    value: ${{ steps.build_kernel_step.outputs.mlgo_applied }}
   ksu_version:
-    description: 'KernelSU version number'
+    description: 'KernelSU Next version number'
     value: ${{ steps.save_metadata.outputs.ksu_version }}
   ksu_type:
-    description: 'KernelSU Variant'
+    description: 'KernelSU Next Variant'
     value: ${{ steps.save_metadata.outputs.ksu_type }}
-  susfs_version:
-    description: 'SUSFS version string'
-    value: ${{ steps.save_metadata.outputs.susfs_version }}
   build_timestamp:
     description: 'Effective kernel build timestamp used in uname -a'
     value: ${{ steps.save_metadata.outputs.build_timestamp }}
@@ -92,6 +121,18 @@ outputs:
   ccache_direct_rate:
     description: 'ccache direct hit rate percentage'
     value: ${{ steps.ccache_stats.outputs.direct_rate }}
+  cve_backports:
+    description: 'CVE backport results for this device (applied / already present / n/a)'
+    value: ${{ steps.cve_summary.outputs.summary }}
+  bore:
+    description: 'BORE result for this device, read from the built .config'
+    value: ${{ steps.sched_summary.outputs.bore }}
+  adios:
+    description: 'ADIOS result for this device, read from the built .config'
+    value: ${{ steps.sched_summary.outputs.adios }}
+  kmi_check:
+    description: 'KMI check result (ABI symbols / missing / CRC changed)'
+    value: ${{ steps.kmi_check.outputs.summary }}
   zip_name:
     description: 'Name of the generated flashable ZIP'
     value: ${{ steps.create_zip.outputs.zip_name }}
@@ -126,6 +167,18 @@ runs:
         echo "Parsed config:"
         jq '.' /tmp/config.json
 
+    - name: Validate KSU Type
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        if [ "${{ inputs.ksu_type }}" != "KSUN" ]; then
+          echo "::error::This action only supports KSUN/KernelSU Next. Got: ${{ inputs.ksu_type }}"
+          exit 1
+        fi
+
+        echo "✅ KSU type validated: ${{ inputs.ksu_type }}"
+
     - name: Validate Inputs
       shell: bash
       run: |
@@ -139,7 +192,7 @@ runs:
         kernel_version="$OP_KERNEL_VERSION"
         os_version="$OP_OS_VERSION"
         hmbird="$OP_HMBIRD"
-        susfs="$OP_SUSFS"
+        nms="$OP_NMS"
         opt="$OP_OPT"
         bbg="$OP_BBG"
         bbr="$OP_BBR"
@@ -156,10 +209,11 @@ runs:
         bindgen="$OP_BINDGEN"
         ds="$OP_DS"
         ntsync="$OP_NTSYNC"
-        sdp900ma="$OP_SDP900MA"
+        sdp900ma="${OP_SDP900MA:-false}"
         blacklist_modules="$OP_BLACKLIST_MODULES"
         optimize='${{ inputs.optimize_level }}'
-        mlgo='${{ inputs.mlgo }}'
+        mlgo='${{ inputs.enable_mlgo }}'
+        afdo='${{ inputs.enable_afdo }}'
         
         errors=()
         
@@ -223,10 +277,10 @@ runs:
           errors+=("Input 'hmbird' contains invalid characters. Allowed: 'true' or 'false'. Got: '$hmbird'")
         fi
         
-        if [[ -z "$susfs" ]]; then
-          errors+=("Input 'susfs' cannot be empty")
-        elif [[ "$susfs" != "true" && "$susfs" != "false" ]]; then
-          errors+=("Input 'susfs' contains invalid characters. Allowed: 'true' or 'false'. Got: '$susfs'")
+        if [[ -z "$nms" ]]; then
+          errors+=("Input 'NMS' cannot be empty")
+        elif [[ "$nms" != "true" && "$nms" != "false" ]]; then
+          errors+=("Input 'NMS' contains invalid characters. Allowed: 'true' or 'false'. Got: '$nms'")
         fi
         
         if [[ -z "$opt" ]]; then
@@ -289,15 +343,10 @@ runs:
           errors+=("Input 'unicode' contains invalid characters. Allowed: 'true' or 'false'. Got: '$unicode'")
         fi
         
-        # OP_C_COMPILER currently has no checks!
         
-        # OP_RUST_COMPILER currently has no checks!
         
-        # OP_ZYC_COMPILER currently has no checks!
         
-        # OP_BINDGEN currently has no checks!
         
-        # OP_BLACKLIST_MODULES currently has no checks!
         
         if [[ -z "$ds" ]]; then
           errors+=("Input 'ds' cannot be empty")
@@ -311,9 +360,7 @@ runs:
           errors+=("Input 'ntsync' contains invalid characters. Allowed: 'true' or 'false'. Got: '$ntsync'")
         fi
 
-        if [[ -z "$sdp900ma" ]]; then
-          errors+=("Input 'sdp900ma' cannot be empty")
-        elif [[ "$sdp900ma" != "true" && "$sdp900ma" != "false" ]]; then
+        if [[ "$sdp900ma" != "true" && "$sdp900ma" != "false" ]]; then
           errors+=("Input 'sdp900ma' contains invalid characters. Allowed: 'true' or 'false'. Got: '$sdp900ma'")
         fi
         
@@ -321,10 +368,15 @@ runs:
           O2|O3) ;;
           *) errors+=("optimize_level must be O2 or O3. Got: '$optimize'"); ;;
         esac
-
-        case "${mlgo}" in
-          true|false) ;;
-          *) errors+=("mlgo must be 'true' or 'false'. Got: '${mlgo}'"); ;;
+        
+        case "$mlgo" in
+          true|false|'') ;;
+          *) errors+=("enable_mlgo must be 'true' or 'false'. Got: '$mlgo'"); ;;
+        esac
+        
+        case "$afdo" in
+          true|false|'') ;;
+          *) errors+=("enable_afdo must be 'true' or 'false'. Got: '$afdo'"); ;;
         esac
         
         if [ ${#errors[@]} -ne 0 ]; then
@@ -361,7 +413,6 @@ runs:
         git config --global feature.manyFiles true
         git config --global core.fsmonitor true
         git config --global pack.sparse true
-        git config --global http.sslVerify false
 
     - name: Sync Kernel Source
       id: sync-kernel-source
@@ -383,13 +434,10 @@ runs:
         AK3_DIR="$CONFIG_DIR/AnyKernel3"
         DEBUG_ARTIFACTS_DIR="$GITHUB_WORKSPACE/debug_artifacts"
         KERNEL_PATCHES_DIR="$GITHUB_WORKSPACE/kernel_patches"
-        SUSFS_DIR="$GITHUB_WORKSPACE/susfs4ksu"
-        KSU_DIR="$KERNEL_PLATFORM_DIR/KernelSU"
-        KSUN_DIR="$KERNEL_PLATFORM_DIR/KernelSU-Next"
+        KSU_DIR="$KERNEL_PLATFORM_DIR/KernelSU-Next"
         mkdir -p "$ARTIFACTS_DIR"
         mkdir -p "$DEBUG_ARTIFACTS_DIR"
         
-        # Save to environment for later steps
         echo "CONFIG_FOLDER=$CONFIG_DIR" >> "$GITHUB_ENV"
         echo "ARTIFACTS_FOLDER=$ARTIFACTS_DIR" >> "$GITHUB_ENV"
         echo "KERNEL_PLATFORM_FOLDER=$KERNEL_PLATFORM_DIR" >> "$GITHUB_ENV"
@@ -398,17 +446,37 @@ runs:
         echo "AK3_FOLDER=$AK3_DIR" >> "$GITHUB_ENV"
         echo "DEBUG_ARTIFACTS_FOLDER=$DEBUG_ARTIFACTS_DIR" >> "$GITHUB_ENV"
         echo "KERNEL_PATCHES_FOLDER=$KERNEL_PATCHES_DIR" >> "$GITHUB_ENV"
-        echo "SUSFS_FOLDER=$SUSFS_DIR" >> "$GITHUB_ENV"
         echo "KSU_FOLDER=$KSU_DIR" >> "$GITHUB_ENV"
-        echo "KSUN_FOLDER=$KSUN_DIR" >> "$GITHUB_ENV"
         
-        DEBUG_ZIP_NAME="debug_${OP_MODEL}_${OP_OS_VERSION}.zip"
+        DEBUG_ZIP_NAME="debug_${OP_MODEL}.zip"
         echo "DEBUG_ZIP_NAME=$DEBUG_ZIP_NAME" >> "$GITHUB_ENV"
+
+    # A Google-built GKI (OP16) has no OnePlus kernel_platform: take the stock build's own toolchain,
+    # one subdirectory of each AOSP prebuilts repo, as pinned in the config's aosp_prebuilts.
+    - name: Fetch AOSP prebuilts
+      if: ${{ env.OP_AOSP_PREBUILTS != '' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Fetch AOSP prebuilts"
+        jq -c '.[]' <<<"$OP_AOSP_PREBUILTS" | while read -r p; do
+          project=$(jq -r .project <<<"$p") rev=$(jq -r .rev <<<"$p") sub=$(jq -r .subdir <<<"$p")
+          dest="$CONFIG_FOLDER/$(jq -r .path <<<"$p")"
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::$project: rev must be a commit sha"; exit 1; }
+          url="https://android.googlesource.com/$project/+archive/$rev/$sub.tar.gz"
+          for attempt in 1 2 3; do
+            rm -rf "$dest" && mkdir -p "$dest"
+            if curl -fsSL --retry 3 --retry-delay 5 "$url" | tar -xz -C "$dest"; then break; fi
+            [ "$attempt" -lt 3 ] || { echo "::error::could not fetch $url"; exit 1; }
+            sleep $((attempt * 10))
+          done
+          echo "$project@${rev:0:12}/$sub -> ${dest#"$CONFIG_FOLDER"/} ($(du -sh "$dest" | cut -f1))"
+        done
+        echo "::endgroup::"
 
     - name: Set Kernel build-tools to Path
       shell: bash
       run: |
-        # Set Kernel build-tools to Path
         set -euo pipefail
         echo "${KERNEL_PLATFORM_FOLDER}/prebuilts/kernel-build-tools/linux-x86/bin/" >> $GITHUB_PATH
         echo "${KERNEL_PLATFORM_FOLDER}/prebuilts/kernel-build-tools/linux_musl-x86/bin/" >> $GITHUB_PATH
@@ -434,6 +502,7 @@ runs:
         fi
         
         BRANCH_VALUE="${BRANCH_LINE#*=}"
+        BRANCH_VALUE="${BRANCH_VALUE//\"/}"
         ANDROID_VERSION="${BRANCH_VALUE%-*}"
         
         if [ -z "$ANDROID_VERSION" ]; then
@@ -455,15 +524,9 @@ runs:
           echo "KERNEL_VER=$VERSION.$PATCHLEVEL"
           echo "TKERNEL_VER=$FULL_VERSION"
           echo "KERNEL_FULL_VER=$ANDROID_VERSION-$FULL_VERSION"
-          if [ "${{ env.OP_SUSFS }}" = true ]; then
-            echo "SUSFS_KERNEL_BRANCH=gki-$ANDROID_VERSION-$VERSION.$PATCHLEVEL"
-          fi
         } >> "$GITHUB_ENV"
         
         echo "✅ Detected: $ANDROID_VERSION-$FULL_VERSION"
-        if [ "${{ env.OP_SUSFS }}" = true ]; then
-          echo "   SUSFS Branch: gki-$ANDROID_VERSION-$VERSION.$PATCHLEVEL"
-        fi
         echo "::endgroup::"
 
     - name: 🏷️ Set Build Identity (Hardcoded)
@@ -472,8 +535,10 @@ runs:
         set -euo pipefail
         echo "::group::Set build user/host"
                 
-        BUILD_USER="OnePlus"
-        BUILD_HOST="ubuntu-build"
+        BUILD_USER="kleaf"
+        # stock OnePlus-built (-o) kernels, unlike Google GKI (-4k)
+        [[ "${OP_UNAME:-}" == *-o-* && "${OP_UNAME:-}" != *-4k ]] && BUILD_USER="build-user"
+        BUILD_HOST="build-host"
         
         echo "BUILD_USER=$BUILD_USER" >> "$GITHUB_ENV"
         echo "BUILD_HOST=$BUILD_HOST" >> "$GITHUB_ENV"
@@ -487,14 +552,12 @@ runs:
     - name: Check or Detect Clang
       shell: bash
       run: |
-        # Check or Detect Clang
         set -euo pipefail
         echo "::group::Detect Clang"
         CLANG_FOUND=false
         CLANG_BIN=""
         
         if [ -n "$OP_ZYC_COMPILER" ]; then
-          # Priority 1: User explicitly wants ZyC compiler
           echo "OP_ZYC_COMPILER detected as download link: $OP_ZYC_COMPILER"
           
           ZYC_DIR="$CONFIG_FOLDER/compiler/zyc"
@@ -527,15 +590,11 @@ runs:
           done
         
           if [ "$download_success" = true ]; then
-            # Extract
             echo "Extracting to $ZYC_DIR ..."
             if tar -xzf "$TEMP_TAR" -C "$ZYC_DIR" 2>/dev/null; then
-              # Symlink extraction fix
               tar -xzf "$TEMP_TAR" -C "$ZYC_DIR" 2>/dev/null || true
-              # Cleanup
               rm -f "$TEMP_TAR"
               
-              # Verify clang exists
               if [ -x "$ZYC_DIR/bin/clang" ]; then
                   CLANG_BIN="$ZYC_DIR/bin"
                   CLANG_FOUND=true
@@ -551,7 +610,6 @@ runs:
           fi
         
         elif [ -n "$OP_C_COMPILER" ]; then
-          # Priority 2: User specified a custom C compiler
           if [ -x "$CONFIG_FOLDER/$OP_C_COMPILER/clang" ]; then
             CLANG_BIN="$CONFIG_FOLDER/$OP_C_COMPILER"
             CLANG_FOUND=true
@@ -561,7 +619,6 @@ runs:
         fi
         
         if [ "$CLANG_FOUND" = false ]; then
-          # Priority 3: Auto-detect from prebuilts (when both variables are empty / user clang not found)
           for base in "$KERNEL_PLATFORM_FOLDER/prebuilts" "$KERNEL_PLATFORM_FOLDER/prebuilts-master"; do
             [ -d "$base/clang/host/linux-x86" ] || continue
             latest=$(ls -d "$base/clang/host/linux-x86/clang-r"* 2>/dev/null | sort -V | tail -n1 || true)
@@ -574,7 +631,6 @@ runs:
         fi
         
         if [ "$CLANG_FOUND" = false ] && command -v clang >/dev/null 2>&1; then
-          # Priority 4: Fallback to system-installed clang
           CLANG_BIN="$(dirname "$(command -v clang)")"
           CLANG_FOUND=true
           echo "Using system clang."
@@ -609,7 +665,6 @@ runs:
       shell: bash
       if: ${{ env.OP_RUST_BUILD == 'true' }}
       run: |
-        # Check or Detect Rust & bindgen
         set -euo pipefail
         echo "::group::Detect Rust & bindgen"
         RUSTC_FOUND=false
@@ -675,13 +730,11 @@ runs:
       shell: bash
       if: ${{ env.OP_RUST_BUILD == 'true'  && !env.BINDGEN_BIN_PATH }}
       run: |
-        # Install bindgen via cargo (no full rustc needed)
         set -euo pipefail
         echo "::group::Install bindgen only (no rustc)"
         curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
         source $HOME/.cargo/env
         
-        # Install bindgen CLI only (~50-100MB total)
         cargo install bindgen-cli --version 0.69.5
         
         BINDGEN=$(which bindgen)
@@ -689,7 +742,6 @@ runs:
         echo "$BINDGEN_BIN" >> $GITHUB_PATH
         echo "BINDGEN=$BINDGEN" >> "$GITHUB_ENV"
         
-        # Verify
         bindgen --version
         echo "::endgroup::"
 
@@ -697,12 +749,49 @@ runs:
       shell: bash
       if: ${{ env.OP_RUST_BUILD == 'true' }}
       run: |
-        # Test Rust & bindgen
         set -euo pipefail
         echo "::group::Test Rust & bindgen"
         cd "$COMMON_KERNEL_FOLDER"
         export RUSTTARGET="aarch64-linux-android"
         make V=1 rustavailable
+        echo "::endgroup::"
+
+    - name: Fingerprint cache-invalidating build flags
+      shell: bash
+      env:
+        FP_CONFIG: ${{ inputs.op_config_json }}
+        FP_OPT: ${{ inputs.optimize_level }}
+        FP_MLGO: ${{ inputs.enable_mlgo }}
+        FP_AFDO: ${{ inputs.enable_afdo }}
+        FP_ADIOS: ${{ inputs.enable_adios }}
+        FP_BORE: ${{ inputs.enable_bore }}
+        FP_BORE_ON: ${{ inputs.bore_default_on }}
+        FP_SPOOF: ${{ inputs.spoof_config_gz }}
+        FP_SUSFS: ${{ inputs.susfs_ref }}
+        FP_NOMOUNT: ${{ inputs.nomount_ref }}
+        FP_PATCHES: ${{ inputs.patches_ref }}
+        FP_KSU: ${{ inputs.ksu_branch_or_hash }}
+      run: |
+        set -euo pipefail
+        echo "::group::Fingerprint build flags for the ccache key"
+        # Every value below reaches KCFLAGS, .config (so include/generated/autoconf.h,
+        # which every TU includes) or the patched source. Objects built with one set are
+        # unusable by another, and model+kernel+clang alone cannot tell them apart: the
+        # restore then reports a hit, misses ~100% of it, and saves over the bucket the
+        # other variant restores next. Both variants pay a full cold build, forever.
+        # ktimestamp/kcompiler are excluded on purpose -- they only reach compile.h, one object.
+        # The KSU sha is excluded too: it moves almost daily, and ccache already keys
+        # each object on its own inputs, so a new commit only recompiles what it touched.
+        cfg="$(jq -Sc 'del(.ktimestamp, .kcompiler, .stock_release)' <<<"$FP_CONFIG")"
+        fp="$(printf '%s\0' \
+          "$FP_OPT" "$FP_MLGO" "$FP_AFDO" "$FP_ADIOS" "$FP_BORE" "$FP_BORE_ON" \
+          "$FP_SPOOF" "$FP_SUSFS" "$FP_NOMOUNT" "$FP_PATCHES" "$cfg" \
+          | sha256sum | cut -c1-8)"
+        echo "CCACHE_FLAG_FP=$fp" >> "$GITHUB_ENV"
+        echo "ccache flag fingerprint: $fp"
+        echo "  opt=$FP_OPT mlgo=$FP_MLGO afdo=$FP_AFDO adios=$FP_ADIOS bore=$FP_BORE/$FP_BORE_ON spoof=$FP_SPOOF"
+        echo "  susfs=$FP_SUSFS nomount=$FP_NOMOUNT patches=$FP_PATCHES ksu=$FP_KSU (not in fingerprint)"
+        echo "  device config: $(sha256sum <<<"$cfg" | cut -c1-8) (configs/*.json minus ktimestamp)"
         echo "::endgroup::"
 
     - name: Restore ccache cache
@@ -711,12 +800,13 @@ runs:
       if: ${{ inputs.clean == false || inputs.clean == 'false' }}
       with:
         cache_path: ${{ env.CCACHE_DIR }}
-        cache_key: ${{ inputs.ksu_type }}-v3-${{ env.OP_MODEL }}-${{ env.OP_OS_VERSION }}-${{ env.KERNEL_FULL_VER }}-${{ env.CLANG_VERSION_SHORT }}
+        cache_key: ${{ inputs.ksu_type }}-v4-${{ env.OP_MODEL }}-${{ env.OP_OS_VERSION }}-${{ env.KERNEL_FULL_VER }}-${{ env.CCACHE_FLAG_FP }}-${{ env.CLANG_VERSION_SHORT }}
         cache_bucket: "ccache-cache"
         debug: ${{ inputs.debug }}
+        github_token: ${{ inputs.github_token }}
         restore_keys: |
-          ${{ inputs.ksu_type }}-v3-${{ env.OP_MODEL }}-${{ env.OP_OS_VERSION }}-${{ env.KERNEL_FULL_VER }}-
-          ${{ inputs.ksu_type }}-v3-${{ env.OP_MODEL }}-${{ env.OP_OS_VERSION }}-
+          ${{ inputs.ksu_type }}-v4-${{ env.OP_MODEL }}-${{ env.OP_OS_VERSION }}-${{ env.KERNEL_FULL_VER }}-${{ env.CCACHE_FLAG_FP }}-
+          ${{ inputs.ksu_type }}-v4-${{ env.OP_MODEL }}-${{ env.OP_OS_VERSION }}-${{ env.KERNEL_FULL_VER }}-*-${{ env.CLANG_VERSION_SHORT }}.
 
     - name: Check and Prepare Caches
       shell: bash
@@ -725,11 +815,13 @@ runs:
         set -euo pipefail
         
         echo "/usr/lib/ccache" >> $GITHUB_PATH
+
+        echo "CCACHE_NOINODECACHE=true" >> $GITHUB_ENV
         
         echo "Current ccache configuration:"
         ccache -p
         
-        if [ -d "$CCACHE_DIR" ] && find "$CCACHE_DIR" -maxdepth 2 -type f -print -quit 2>/dev/null | grep -q .; then
+        if [ -d "$CCACHE_DIR" ] && find "$CCACHE_DIR" -type f -print -quit 2>/dev/null | grep -q .; then
           echo "✅ Restored cache found"
           echo ""
           echo "Pre-build cache statistics:"
@@ -743,132 +835,26 @@ runs:
         fi
         
         ccache -z
-        rm -f "$CCACHE_DIR/ccache.log"
         
-        # Blacklist Risky files from ccache
-        sed -i '1i // CI_RUN_ID: ${{ github.run_id }}' "$COMMON_KERNEL_FOLDER/kernel/configs.c"
-        sed -i '1i // ccache:disable' "$COMMON_KERNEL_FOLDER/kernel/configs.c"
-
-        if head -n 1 "$COMMON_KERNEL_FOLDER/kernel/configs.c" | grep -q "// ccache:disable"; then
-            echo "Success: ccache is disabled for this file!"
-        else
-            echo "Error: Modification failed or line is missing."
-        fi
-
         echo "::endgroup::"
 
-    - name: Fetch SusFS and Other Dependencies
+    - name: Fetch Build Dependencies
       shell: bash
       run: |
         echo "::group::Fetch dependencies"
         set -euo pipefail
-        echo "Fetching SusFS and other dependencies..."
+        echo "Fetching build dependencies..."
         
         
-        if [ "${{ env.OP_SUSFS }}" = true ]; then
-          # Determine SUSFS branch/commit to use
-          SUSFS_INPUT="${{ inputs.susfs_commit_hash_or_branch }}"
-          
-          # Default SUSFS branches for each kernel version
-          declare -A DEFAULT_SUSFS=(
-            ["android12-5.10"]="gki-android12-5.10"
-            ["android13-5.15"]="gki-android13-5.15"
-            ["android14-6.1"]="gki-android14-6.1"
-            ["android15-6.6"]="gki-android15-6.6"
-            ["android16-6.12"]="gki-android16-6.12"
-          )
-          
-          # Determine which SUSFS ref to use
-          KERNEL_KEY="${{ env.ANDROID_VER }}-${{ env.KERNEL_VER }}"
-          if [ -z "$SUSFS_INPUT" ]; then
-            # use kernel-specific default
-            SUSFS_BRANCH="${DEFAULT_SUSFS[$KERNEL_KEY]:-gki-android15-6.6}"
-            echo "ℹ️  Using default SUSFS branch for $KERNEL_KEY: $SUSFS_BRANCH"
-          else
-            # 40-char hash or branch/commit passed directly
-            SUSFS_BRANCH="$SUSFS_INPUT"
-            echo "🔧 Using resolved SUSFS ref: $SUSFS_BRANCH"
-          fi
-        fi
-        
-        retry_fetch_archive() {
-          local url="$1"
-          local branch="${2:-main}"
-          local max_attempts=3
-          local attempt=1
-          
-          local repo_name=$(basename "$url" .git)
-          local safe_branch=$(echo "$branch" | tr '/' '_')
-          local archive_name="${repo_name}_${safe_branch}.tar.gz"
-          local shm_path="/dev/shm/$archive_name"
-          
-          local nproc=$(nproc 2>/dev/null || echo 4)
-          
-          local aria_log_flags="--quiet --summary-interval=0"
-          if [ "${{ inputs.debug }}" = "true" ]; then
-              aria_log_flags="--summary-interval=5" # Show progress every 5s in debug
-          fi
-          
-          local user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-          local aria2_args=(
-            --user-agent="$user_agent"
-            --header "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,application/octet-stream,*/*;q=0.8"
-            --header "Accept-Language: en-US,en;q=0.9"
-            --header "Sec-Fetch-Dest: document"
-            --header "Sec-Fetch-Mode: navigate"
-            --header "Sec-Fetch-Site: none"
-            --header "Sec-Fetch-User: ?1"
-            --header "Upgrade-Insecure-Requests: 1"
-          )
-          
-          local download_url=""
-          if [[ "$url" == *"github.com"* ]]; then
-              download_url="${url%.git}/archive/refs/heads/${branch}.tar.gz"
-          elif [[ "$url" == *"gitlab.com"* ]]; then
-              local project_path=$(echo "$url" | sed -E 's#^https?://gitlab\.com/##; s#\.git$##; s#/#%2F#g')
-              download_url="https://gitlab.com/api/v4/projects/${project_path}/repository/archive.tar.gz?sha=${branch}"
-          else
-              echo "::error::Unsupported host: $url"
-              return 1
-          fi
-          
-          while [ $attempt -le $max_attempts ]; do
-              local conn=1
-              case $attempt in
-                1) conn=16 ;;
-                2) conn=4 ;;
-                *) conn=1 ;;
-              esac
-              echo " Attempt $attempt/$max_attempts: High-speed fetch for $repo_name ($branch)"
-              
-              if aria2c -x"$conn" -s"$conn" -j16 -k1M --retry-wait=2 --max-tries=5 -d "/dev/shm" -o "$archive_name" --allow-overwrite=true "${aria2_args[@]}" $aria_log_flags "$download_url"; then
-                  mkdir -p "$repo_name"
-                  if tar -I "pigz -p $nproc -b 256" -x --record-size=1M -f "$shm_path" -C "$repo_name" --strip-components=1 --no-same-owner; then
-                      echo "✅ Success: $repo_name synced"
-                      rm -f "$shm_path"
-                      return 0
-                  fi
-              fi
-              
-              echo "⚠️ Attempt $attempt failed, clearing RAM and retrying..."
-              rm -rf "$repo_name" "$shm_path" 2>/dev/null
-              sleep 5
-              attempt=$((attempt + 1))
-          done
-          
-          echo "::error::All attempts failed for $url"
-          return 1
-        }
         
         retry_clone() {
           local url="$1"
           local branch="${2:-main}"
           local depth="${3:-1}"
-          local dir="$(basename "$url" .git)"
+          local dir="${4:-$(basename "$url" .git)}"
           local max_attempts=3
           local attempt=1
           
-          # Build git clone args
           local clone_args=(--branch "$branch")
           if [ "$depth" != "0" ] && [ -n "$depth" ]; then
             clone_args+=(--depth "$depth")
@@ -877,7 +863,6 @@ runs:
           while [ $attempt -le $max_attempts ]; do
             echo "🔄 Attempt $attempt/$max_attempts: cloning $url ($branch)${depth:+ [depth=$depth]}"
             
-            # Clone with dynamic args
             git clone "${clone_args[@]}" "$url" "$dir" && {
               echo "✅ Success"
               return 0
@@ -893,32 +878,142 @@ runs:
         }
         
         retry_clone "https://github.com/WildKernels/kernel_patches.git" "main" "1"
-        
-        if [ "${{ env.OP_SUSFS }}" = true ]; then
-          echo "Using SUSFS branch/commit: $SUSFS_BRANCH"
-          # Use the git protocol: GitLab's archive API is rate-limited per IP for
-          # unauthenticated traffic (HTTP 429 on shared GitHub runners).
-          susfs_fetched=false
-          for attempt in 1 2 3; do
-            echo "🔄 Attempt $attempt/3: fetching susfs4ksu ($SUSFS_BRANCH)"
-            rm -rf susfs4ksu
-            if git init -q susfs4ksu \
-              && git -C susfs4ksu fetch -q --depth 1 "https://gitlab.com/simonpunk/susfs4ksu.git" "$SUSFS_BRANCH" \
-              && git -C susfs4ksu checkout -q FETCH_HEAD; then
-              susfs_fetched=true
-              echo "✅ Success: susfs4ksu synced ($(git -C susfs4ksu rev-parse --short HEAD))"
-              break
-            fi
-            sleep $((attempt * 5))
-          done
-          if [ "$susfs_fetched" != true ]; then
-            echo "::error::Failed to fetch SUSFS after multiple attempts"
+        _pref="${{ inputs.patches_ref }}"
+        retry_clone "https://github.com/Bouteillepleine/kernel_patches.git" "${_pref:-main}" "1" "bouton_kernel_patches"
+        echo "kernel_patches ref: ${_pref:-main}"
+
+        echo "BOUTEILLE_KERNEL_PATCHES_FOLDER=$GITHUB_WORKSPACE/bouton_kernel_patches" >> "$GITHUB_ENV"
+        echo "BOUTEILLE_BBR3_PATCHES_FOLDER=$GITHUB_WORKSPACE/bouton_kernel_patches/common/bbrv3" >> "$GITHUB_ENV"
+
+        if [ "${{ inputs.enable_adios }}" = "true" ]; then
+          echo "ADIOS_PATCHES_FOLDER=$GITHUB_WORKSPACE/bouton_kernel_patches/experimental" >> "$GITHUB_ENV"
+        fi
+
+        SUSFS_REF='${{ inputs.susfs_ref }}'
+        # Normalised here too: the caller passes susfs_ref through untouched,
+        # and an empty value never survives a workflow_dispatch.
+        case "$SUSFS_REF" in off|none|-1) SUSFS_REF="" ;; esac
+        SUSFS_URL="https://gitlab.com/simonpunk/susfs4ksu.git"
+        SUSFS_BRANCH="gki-${ANDROID_VER}-${KERNEL_VER}"
+        # susfs4ksu has no 6.18 branch. 6.18 takes the android16-6.12 patch;
+        # kernel_patches places what 6.18 rewrote (common/_susfs/android17-6.18).
+        if [ "$KERNEL_VER" = 6.18 ]; then SUSFS_BRANCH="gki-android16-6.12"; fi
+        SUSFS_DIR="$GITHUB_WORKSPACE/susfs4ksu"
+        rm -rf "$SUSFS_DIR"
+        if [ -z "$SUSFS_REF" ]; then
+          echo "SUSFS_ON=false" >> "$GITHUB_ENV"
+          echo "susfs_ref is empty: building without SUSFS"
+        else
+          # The patch filenames are keyed on the GKI branch of the device, so that
+          # key is derived here even when the ref points somewhere else.
+          if [ "$SUSFS_REF" = auto ]; then
+            retry_clone "$SUSFS_URL" "$SUSFS_BRANCH" "1" "$SUSFS_DIR"
+          elif [[ "$SUSFS_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            git init -q "$SUSFS_DIR"
+            git -C "$SUSFS_DIR" remote add origin "$SUSFS_URL"
+            attempt=1
+            until git -C "$SUSFS_DIR" fetch --depth 1 origin "$SUSFS_REF"; do
+              [ "$attempt" -lt 3 ] || { echo "::error::could not fetch susfs4ksu@$SUSFS_REF"; exit 1; }
+              sleep $((attempt++ * 5))
+            done
+            git -C "$SUSFS_DIR" checkout -q FETCH_HEAD
+          else
+            retry_clone "$SUSFS_URL" "$SUSFS_REF" "1" "$SUSFS_DIR"
+          fi
+          if [ ! -f "$SUSFS_DIR/kernel_patches/50_add_susfs_in_${SUSFS_BRANCH}.patch" ]; then
+            echo "::error::susfs4ksu@$SUSFS_REF carries no kernel_patches/50_add_susfs_in_${SUSFS_BRANCH}.patch; pass a ref from the $SUSFS_BRANCH branch or leave susfs_ref on auto"
             exit 1
           fi
-          echo "SUSFS_COMMIT_SHA=$SUSFS_BRANCH" >> $GITHUB_ENV
+          {
+            echo "SUSFS_ON=true"
+            echo "SUSFS_FOLDER=$SUSFS_DIR"
+            echo "SUSFS_KERNEL_BRANCH=$SUSFS_BRANCH"
+            echo "SUSFS_COMMIT_SHA=$(git -C "$SUSFS_DIR" rev-parse HEAD)"
+          } >> "$GITHUB_ENV"
+          echo "susfs4ksu: $SUSFS_REF = $(git -C "$SUSFS_DIR" log --oneline -1)"
         fi
+
         echo "✅ Dependencies cloned"
         echo "::endgroup::"
+
+    - name: 🫥 Snapshot the stock kernel config
+      shell: bash
+      run: |
+        set -uo pipefail
+        echo "::group::Snapshot the stock kernel config"
+
+        # Resolve the config.gz-spoof gate here, while the tree is still pristine:
+        # the first step to touch gki_defconfig is "Add KernelSU Next" below.
+        case '${{ inputs.spoof_config_gz }}' in
+          off) want=false ;;
+          on)  want=true ;;
+          *)   want="${OP_STOCK_CONFIG:-false}" ;;
+        esac
+        # Droidspaces turns on SYSVIPC, DEVTMPFS, PID_NS and POSIX_MQUEUE, every one of
+        # which stock leaves unset. A ds build that reports its real config hands any
+        # app a four-symbol diff against the device it claims to be, so the two travel
+        # together: ds on means the spoof is on, whatever the input asked for.
+        if [ "${OP_DS:-false}" = "true" ] && [ "$want" != "true" ]; then
+          echo "::notice title=config.gz spoof::forced on because Droidspaces is enabled for $OP_MODEL"
+          want=true
+        fi
+        echo "STOCK_CONFIG_WANT=$want" >> "$GITHUB_ENV"
+        if [ "$want" != "true" ]; then
+          echo "config.gz spoof off for $OP_MODEL — not snapshotting"
+          echo "::endgroup::"; exit 0
+        fi
+
+        # Resolve this model's OWN defconfig before any of our patches land. That is
+        # what its stock kernel's config.gz holds — every vendor and SoC symbol an
+        # AOSP GKI prebuilt knows nothing about — and it tracks the sublevel being
+        # built, so unlike a committed capture it cannot go stale.
+        OUT="${RUNNER_TEMP}/out-stock"
+        SNAP="${RUNNER_TEMP}/stock-snapshot.config"
+        rm -rf "$OUT"
+        ok=false
+        for flags in "ARCH=arm64 LLVM=1" "ARCH=arm64"; do
+          if make -C "$COMMON_KERNEL_FOLDER" $flags O="$OUT" gki_defconfig >/dev/null 2>&1; then
+            make -C "$COMMON_KERNEL_FOLDER" $flags O="$OUT" olddefconfig >/dev/null 2>&1 || true
+            ok=true
+            break
+          fi
+          echo "gki_defconfig with '$flags' did not resolve; trying the next form"
+          rm -rf "$OUT"
+        done
+
+        if [ "$ok" != "true" ] || [ ! -s "$OUT/.config" ]; then
+          echo "::warning title=config.gz spoof::could not resolve this model's stock defconfig; falling back to a committed capture or the GKI prebuilt"
+          rm -rf "$OUT"
+          echo "::endgroup::"; exit 0
+        fi
+        if ! head -n 5 "$OUT/.config" | grep -q "Kernel Configuration"; then
+          echo "::warning title=config.gz spoof::resolved defconfig has no kernel-config header; ignoring it"
+          rm -rf "$OUT"
+          echo "::endgroup::"; exit 0
+        fi
+
+        cp "$OUT/.config" "$SNAP"
+        rm -rf "$OUT"
+        echo "STOCK_SNAPSHOT=$SNAP" >> "$GITHUB_ENV"
+        # A copy for auditing, uploaded with the debug artifacts when debug is on.
+        cp "$SNAP" "$DEBUG_ARTIFACTS_FOLDER/stock_config_${OP_MODEL}.config" 2>/dev/null || true
+        # And one on its own, so a spoof_config_gz=on sweep can collect every model's
+        # stock config without turning on debug and dragging vmlinux along with it.
+        mkdir -p "$GITHUB_WORKSPACE/stock_config_snapshot"
+        cp "$SNAP" "$GITHUB_WORKSPACE/stock_config_snapshot/stock_config_${OP_MODEL}.config"
+        echo "✅ snapshot: $(wc -l < "$SNAP") lines, sha256 $(sha256sum "$SNAP" | cut -c1-16)"
+        echo "   $(sed -n 3p "$SNAP")"
+        echo "::endgroup::"
+
+    - name: Upload the stock config snapshot
+      if: ${{ env.STOCK_SNAPSHOT != '' }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: stock-config-${{ env.OP_MODEL }}
+        path: ${{ github.workspace }}/stock_config_snapshot/stock_config_${{ env.OP_MODEL }}.config
+        if-no-files-found: ignore
+        retention-days: 7
+        compression-level: 9
 
     - name: Clean Up ABI Protected Exports
       shell: bash
@@ -930,6 +1025,86 @@ runs:
         sed -i 's/protected_modules = \[.*\]/protected_modules = []/' common/modules.bzl || true
         echo "::endgroup::"
 
+    - name: Fix OPlus duplicate exports
+      shell: bash
+      run: bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/fix_oplus_duplicate_exports.sh"
+
+    - name: Fix OPlus task_struct KABI slots
+      shell: bash
+      run: python3 -I "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/fix_oplus_task_struct_kabi.py"
+
+    - name: Pin KABI type strings
+      if: ${{ env.OP_KABI_PIN != '' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$COMMON_KERNEL_FOLDER"
+        for n in ${OP_KABI_PIN//,/ }; do
+          [[ "$n" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::bad kabi_pin name '$n'"; exit 1; }
+          p="$BOUTEILLE_KERNEL_PATCHES_FOLDER/common/kabi/$KERNEL_VER/$n.patch"
+          [ -f "$p" ] || { echo "::error::no KABI pin $n for $KERNEL_VER"; exit 1; }
+          if patch -p1 -R --dry-run -s -f -F0 < "$p" >/dev/null 2>&1; then echo "$n: already present"; continue; fi
+          patch -p1 -s -f -F0 --no-backup-if-mismatch < "$p" || { echo "::error::KABI pin $n does not apply"; exit 1; }
+          echo "$n: applied"
+        done
+
+    - name: Fix MTK firmware dotdot exception
+      if: ${{ env.KERNEL_VER == '5.10' && (startsWith(env.OP_SOC, 'dimensity') || startsWith(env.OP_SOC, 'helio')) }}
+      shell: bash
+      run: python3 -I "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/fix_mtk_firmware_dotdot.py"
+
+    - name: Apply CVE backports
+      id: cve
+      shell: bash
+      run: |
+        set -euo pipefail
+        D="$BOUTEILLE_KERNEL_PATCHES_FOLDER/common/cve/$KERNEL_VER"
+        [ -d "$D" ] || { echo "no CVE backport series for $KERNEL_VER"; exit 0; }
+        cd "$COMMON_KERNEL_FOLDER"
+        SUB=$(awk '/^SUBLEVEL *=/{print $3; exit}' Makefile)
+        for n in $(ls "$D" | grep -oE '^[0-9]{4}-CVE-[0-9]+-[0-9]+' | sort -u); do
+          r=""
+          for v in "$D/$n.patch" "$D/$n".v*.patch; do
+            [ -f "$v" ] || continue
+            if patch -p1 -R --dry-run -s -f -F0 < "$v" >/dev/null 2>&1; then r="already present"; break; fi
+            if patch -p1 --dry-run -s -f -F0 < "$v" >/dev/null 2>&1; then
+              patch -p1 -s -f -F0 --no-backup-if-mismatch < "$v"; r="applied $(basename "$v")"; break
+            fi
+          done
+          if [ -z "$r" ]; then
+            while IFS='|' read -r p f kind re; do
+              [ "$p" = "$n" ] || continue
+              if [ "$kind" = fixed ] && grep -qP -- "$re" "$f"; then r="already present (marker)"; break; fi
+              if [ "$kind" = requires ] && ! grep -qP -- "$re" "$f"; then r="not applicable"; break; fi
+              if [ "$kind" = minsub ] && [ "$SUB" -lt "$re" ]; then r="not applicable (< .$re)"; break; fi
+            done < "$D/markers"
+          fi
+          [ -n "$r" ] || { echo "::error::$n does not apply to this tree"; exit 1; }
+          echo "$n: $r"
+          printf '%s\t%s\t%s\n' "${n#*-}" "$r" "$(sed -n 's/^Subject: //p' "$D/$n.patch" | head -1)" >> "$RUNNER_TEMP/cve_results.txt"
+        done
+
+    - name: Drop the unbuildable wl2868c regulator
+      shell: bash
+      run: |
+        echo "::group::Drop the unbuildable wl2868c regulator"
+        set -euo pipefail
+        case "$OP_BRANCH" in
+          nms/mt6835)
+            mk="$COMMON_KERNEL_FOLDER/drivers/regulator/Makefile"
+            if [ -f "$mk" ] && grep -q 'wl2868c-regulator\.o' "$mk"; then
+              sed -i '/wl2868c-regulator\.o/d' "$mk"
+              echo "   dropped wl2868c-regulator.o: it calls get_PCB_Version, which this tree exports nowhere"
+            else
+              echo "   nothing to drop"
+            fi
+            ;;
+          *)
+            echo "   not mt6835, nothing to do"
+            ;;
+        esac
+        echo "::endgroup::"
+
     - name: Add KernelSU Next
       shell: bash
       if: ${{ inputs.ksu_type == 'KSUN' }}
@@ -938,53 +1113,132 @@ runs:
         echo "::group::Add KernelSU Next"
         cd "$KERNEL_PLATFORM_FOLDER"
         echo "Adding KernelSU Next..."
+
+        KSUN_SETUP_SCRIPT="$(mktemp /tmp/ksun_setup_XXXXXX.sh)"
+        trap 'rm -f "$KSUN_SETUP_SCRIPT"' EXIT
+
         KSU_INPUT="${{ inputs.ksu_branch_or_hash }}"
+        SETUP_REF="${KSU_INPUT:-dev}"
+
+        echo "Downloading KernelSU Next setup script from $SETUP_REF..."
+        if ! curl --fail --location --proto '=https' --tlsv1.2 -LSs \
+          --retry 5 --retry-delay 5 --retry-all-errors \
+          "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/${SETUP_REF}/kernel/setup.sh" \
+          -o "$KSUN_SETUP_SCRIPT"; then
+          echo "::warning::setup.sh not available at $SETUP_REF, falling back to dev"
+          if ! curl --fail --location --proto '=https' --tlsv1.2 -LSs \
+            --retry 5 --retry-delay 5 --retry-all-errors \
+            "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/dev/kernel/setup.sh" \
+            -o "$KSUN_SETUP_SCRIPT"; then
+            echo "::error::Failed to download KernelSU Next setup.sh after retries"
+            exit 1
+          fi
+        fi
+
+        SCRIPT_SIZE="$(stat -c%s "$KSUN_SETUP_SCRIPT")"
+        if [ "$SCRIPT_SIZE" -lt 512 ]; then
+          echo "::error::Downloaded setup.sh is suspiciously small (${SCRIPT_SIZE} bytes). Aborting."
+          exit 1
+        fi
+
+        if ! head -n1 "$KSUN_SETUP_SCRIPT" | grep -q '^#!'; then
+          echo "::error::Downloaded setup.sh does not start with a shebang. Aborting."
+          exit 1
+        fi
+
+        chmod +x "$KSUN_SETUP_SCRIPT"
+
         if [ -z "$KSU_INPUT" ]; then
-          curl --fail --location --proto '=https' -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -
+          bash "$KSUN_SETUP_SCRIPT"
         else
-          curl --fail --location --proto '=https' -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s "$KSU_INPUT"
+          bash "$KSUN_SETUP_SCRIPT" "$KSU_INPUT"
         fi
         git submodule update --init --recursive
         cd KernelSU-Next/kernel
-        
+
         COMMITS_COUNT=$(/usr/bin/git rev-list --count HEAD)
-        
+
         if [ $COMMITS_COUNT -lt 2684 ]; then
           BASE_VERSION=10200
         else
           BASE_VERSION=30000
         fi
-        
+
         KSU_VERSION=$(expr $COMMITS_COUNT "+" $BASE_VERSION)
-        sed -i "s/DKSU_VERSION=11998/DKSU_VERSION=${KSU_VERSION}/" Makefile
-        
-        if [ -f ksu.c ]; then
-          sed -i 's/#if defined(CONFIG_STACKPROTECTOR) && (defined(CONFIG_ARM64) && !defined(CONFIG_STACKPROTECTOR_PER_TASK))/#if 0/' ksu.c
+
+        if grep -q "fp->f_mode |= FMODE_NONOTIFY" manager/apk_sign.c; then
+          echo "::error::KernelSU-Next reverted the apk scan nonotify fix; re-add kernel_patches/next/apk_scan_nonotify.patch"
+          exit 1
         fi
-        
-        if [[ "$KSU_VERSION" -gt 33095 ]] && [[ "${{ env.KERNEL_VER }}" == "6.12" ]]; then
-          sed -i 's|ccflags-y += -I$(KSU_KERNEL_DIR) -I$(KSU_KERNEL_DIR)/include|ccflags-y += -I$(KSU_KERNEL_DIR) -I$(KSU_KERNEL_DIR)/include -I$(KSU_KERNEL_DIR)/include/uapi|' Kbuild
-          sed -i 's|$(src)|$(abspath $(src))|' Kbuild
-          sed -i 's|$(srctree)/$(src)|$(abspath $(srctree)/$(src))|' Kbuild
+        if ! grep -q "ksu_filp_open_nonotify" manager/throne_tracker.c; then
+          echo "::error::throne_tracker.c no longer opens directories via ksu_filp_open_nonotify"
+          exit 1
         fi
-        
-        if [ "$KSU_VERSION" -lt 12884 ]; then
-          echo "NEED_HOOKS=true" >> $GITHUB_ENV
+
+        # Without a compile-time manager package the throne tracker rescans
+        # /data/app whenever a packages.list pass fails to show the manager, and
+        # that walk is observable from an app that watches its own package dir.
+        THRONE_PATCH="${BOUTEILLE_KERNEL_PATCHES_FOLDER:-}/next/throne_tracker_keep_pin.patch"
+        if grep -q "manager apk still present" manager/throne_tracker.c; then
+          echo "-- throne_tracker already keeps the manager pin upstream"
+        elif [ -f "$THRONE_PATCH" ]; then
+          if ! patch -p1 --forward < "$THRONE_PATCH"; then
+            echo "::error::throne_tracker_keep_pin.patch failed to apply"
+            exit 1
+          fi
+          echo "-- throne_tracker keeps the manager pin across a torn packages.list read"
         else
-          echo "NEED_HOOKS=false" >> $GITHUB_ENV
+          echo "::error::kernel_patches/next/throne_tracker_keep_pin.patch is missing"
+          exit 1
         fi
-        
+
+        if [ -f manager/apk_sign.c ]; then
+          ALT_SIZE="0x326"
+          ALT_HASH="8e2fd3800c10ac3bace8a3ec09a9668a9faf41e42ff8ebf8235be7dac26ee35c"
+          if [ $((ALT_SIZE)) -gt 1024 ]; then
+            echo "::error::ALT_SIZE ${ALT_SIZE} exceeds the kernel CERT_MAX_LENGTH of 1024; use an RSA 2048 signing key"
+            exit 1
+          fi
+          sed -i "s|return check_v2_signature(path, EXPECTED_MANAGER_SIZE, EXPECTED_MANAGER_HASH);|return check_v2_signature(path, EXPECTED_MANAGER_SIZE, EXPECTED_MANAGER_HASH) \|\| check_v2_signature(path, ${ALT_SIZE}, \"${ALT_HASH}\");|" manager/apk_sign.c
+          if ! grep -q "${ALT_HASH}" manager/apk_sign.c; then
+            echo "::error::Failed to patch manager/apk_sign.c for the secondary manager key"
+            exit 1
+          fi
+          echo "-- Secondary manager key trusted: ${ALT_SIZE} / ${ALT_HASH}"
+        fi
+
+        # The uapi include is KSUN's own: app_profile.h moved under include/uapi
+        # (a symlink to the repo-root uapi/) and the Kbuild was not told. Gated on
+        # KSU_VERSION alone -- the layout follows the KSU commit, not the kernel
+        # version, and the -I is appended last, so it can only resolve what fails.
+        if [[ "$KSU_VERSION" -gt 33095 ]]; then
+          sed -i 's|ccflags-y += -I$(KSU_KERNEL_DIR) -I$(KSU_KERNEL_DIR)/include|ccflags-y += -I$(KSU_KERNEL_DIR) -I$(KSU_KERNEL_DIR)/include -I$(KSU_KERNEL_DIR)/include/uapi|' Kbuild
+        fi
+
+        # Kbuild changed $(src) semantics on 6.12, so KSU_KERNEL_DIR resolves relative to
+        # the symlinked drivers/kernelsu and rules built from it (the preinit runner.elf
+        # prerequisite, the -I paths) point outside the tree. Anchor it on the Kbuild's
+        # own absolute directory instead; identical result on older kernels, so this is
+        # not gated on the version -- the anchored seds match only where the problem is.
+        sed -i \
+          -e 's|^KSU_KERNEL_DIR := $(srctree)/$(src)$|KSU_KERNEL_DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))|' \
+          -e 's|^KSU_KERNEL_DIR := $(src)$|KSU_KERNEL_DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))|' \
+          Kbuild
+        if grep -q 'KSU_KERNEL_DIR := $(patsubst' Kbuild; then
+          echo "Anchored KSU_KERNEL_DIR on the Kbuild's own directory (6.12 \$(src) fix)"
+        fi
+
         cd ..
         KSU_COMMIT_SHA=$(git rev-parse HEAD)
         echo "KSU_COMMIT_SHA=$KSU_COMMIT_SHA" >> $GITHUB_ENV
-        
-        
+
+
         echo "Add KSUN Configuration Settings"
         cat >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig" <<EOF
         CONFIG_KSU=y
         CONFIG_KSU_KPROBES_HOOK=n
         EOF
-        
+
         echo "KSUN" >> "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt"
         echo "$KSU_VERSION" >> "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt"
         echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
@@ -992,297 +1246,413 @@ runs:
         echo "✅ KernelSU Next added (commit: ${KSU_COMMIT_SHA:0:8})"
         echo "::endgroup::"
 
-    - name: Add KernelSU
+    # KernelSU-Next 8b9d7a7a resolves the SELinux helpers through kallsyms and
+    # calls the raw address. Under legacy Clang CFI (< 6.1) that traps in
+    # cfi_check_fail during init -- a silent bootloop on every 5.10/5.15 device.
+    # Bisected on OP11: boots on 2482c569, bootloops on 8b9d7a7a, engine and
+    # kernel source held constant. No-op on a KernelSU-Next without the defect,
+    # and a no-op at runtime wherever CONFIG_CFI_CLANG is off.
+    - name: Fix KSU SELinux symbol calls under CFI
       shell: bash
-      if: ${{ inputs.ksu_type == 'KSU' }}
       run: |
-        set -euo pipefail
-        echo "::group::Add KernelSU"
-        cd "$KERNEL_PLATFORM_FOLDER"
-        echo "Adding KernelSU..."
-        KSU_INPUT="${{ inputs.ksu_branch_or_hash }}"
-        if [ -z "$KSU_INPUT" ]; then
-          curl --fail --location --proto '=https' -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -
-        else
-          curl --fail --location --proto '=https' -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -s "$KSU_INPUT"
-        fi
-        git submodule update --init --recursive
-        cd KernelSU/kernel
-        BASE_VERSION=30000
-        KSU_VERSION=$(expr $(/usr/bin/git rev-list --count HEAD) "+" $BASE_VERSION)
-        sed -i "s/DKSU_VERSION=16/DKSU_VERSION=${KSU_VERSION}/" Makefile
-        
-        if [ -f ksu.c ]; then
-          sed -i 's/#if defined(CONFIG_STACKPROTECTOR) && (defined(CONFIG_ARM64) && !defined(CONFIG_STACKPROTECTOR_PER_TASK))/#if 0/' ksu.c
-        fi
-        
-        if [[ "$KSU_VERSION" -gt 32427 ]] && [[ "${{ env.KERNEL_VER }}" == "6.12" ]]; then
-          sed -i 's|ccflags-y += -I$(KSU_KERNEL_DIR) -I$(KSU_KERNEL_DIR)/include|ccflags-y += -I$(KSU_KERNEL_DIR) -I$(KSU_KERNEL_DIR)/include -I$(KSU_KERNEL_DIR)/include/uapi|' Kbuild
-          sed -i 's|$(src)|$(abspath $(src))|' Kbuild
-          sed -i 's|$(srctree)/$(src)|$(abspath $(srctree)/$(src))|' Kbuild
-        fi
-        
-        echo "NEED_HOOKS=false" >> $GITHUB_ENV
-        
-        cd ..
-        KSU_COMMIT_SHA=$(git rev-parse HEAD)
-        echo "KSU_COMMIT_SHA=$KSU_COMMIT_SHA" >> $GITHUB_ENV
-        
-        echo "Add KSU Configuration Settings"
-        cat >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig" <<EOF
-        CONFIG_KSU=y
-        EOF
-        
-        echo "KSU" >> "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt"
-        echo "$KSU_VERSION" >> "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt"
-        echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
-        echo "KernelSU Version: $KSU_VERSION"
-        echo "✅ KernelSU added (commit: ${KSU_COMMIT_SHA:0:8})"
-        echo "::endgroup::"
+        bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/fix_ksu_cfi_symbol_calls.sh"
 
-    - name: Apply SUSFS Patches
+    # SUSFS, in place of NoMount. Three parts, in this order: the SUSFS sources
+    # into common/, the KernelSU-Next side (upstream's enable patch plus our
+    # per-rejected-file fix set, because the enable patch is written against
+    # tiann's tree), then the kernel side. Every reject is either repaired by a
+    # named patch or fails the build -- a half-applied hiding stack boots and
+    # lies about what it hides, which is worse than a red run.
+    - name: Apply NoMount (hookless) Patch
+      if: ${{ env.OP_NMS == 'true' }}
       shell: bash
-      if: ${{ env.OP_SUSFS == 'true' }}
+      env:
+        NOMOUNT_REF: ${{ inputs.nomount_ref }}
+      run: |
+        bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/apply_nomount_stack.sh" hookless
+
+    - name: Record NoMount Version
+      if: ${{ env.OP_NMS == 'true' }}
+      shell: bash
+      run: |
+        bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/apply_nomount_stack.sh" record-version
+        bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/apply_nomount_stack.sh" hook
+        bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/apply_nomount_stack.sh" ghost
+        bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/apply_nomount_stack.sh" pathhide
+
+    # Every family is applied at fuzz 0, but `patch` still exits 0 when a hunk
+    # lands at an offset -- and an offset can put a guard inside the wrong
+    # function. That is not hypothetical: ghost_notdir.patch sat in
+    # path_parentat() instead of path_lookupat() for four kernel versions with
+    # every build green. do_verify() asserts per family that each guard is
+    # inside the function it names, so a mislanded hunk fails the build here
+    # rather than shipping a cloak with a hole in it.
+    - name: Verify NoMount stack
+      if: ${{ env.OP_NMS == 'true' }}
+      shell: bash
       run: |
         set -euo pipefail
-        echo "::group::Apply SUSFS patches"
-        cd "$KERNEL_PLATFORM_FOLDER"
-        echo "Applying SUSFS patches..."
-        cp "$SUSFS_FOLDER/kernel_patches/fs/"* "$COMMON_KERNEL_FOLDER/fs/"
-        cp "$SUSFS_FOLDER/kernel_patches/include/linux/"* "$COMMON_KERNEL_FOLDER/include/linux/"
-        
-        susfs_version=$(grep '#define SUSFS_VERSION' "$COMMON_KERNEL_FOLDER/include/linux/susfs.h" | awk -F'"' '{print $2}')
-        echo "SUSVER=$susfs_version" >> $GITHUB_ENV
-        echo "$susfs_version" >> "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt"
-        echo "SusFS Version: $susfs_version"
-        
-        # Function to compare semantic versions
-        version_lte() {
-          [ "$(printf '%s\n' "$2" "$1" | sort -V | head -n1)" = "$1" ]
-        }
-        
-        if version_lte "${susfs_version:1}" "1.5.12"; then
-          echo "NEED_HOOKS=true" >> $GITHUB_ENV
-        else
-          echo "NEED_HOOKS=false" >> $GITHUB_ENV
+        bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/apply_nomount_stack.sh" verify
+
+    - name: Apply SUSFS
+      if: ${{ env.SUSFS_ON == 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Apply SUSFS"
+
+        SUSFS_KP="$SUSFS_FOLDER/kernel_patches"
+        FIX_BASE="$BOUTEILLE_KERNEL_PATCHES_FOLDER/next/susfs_fix_patches"
+
+        cp "$SUSFS_KP/fs/"*.c "$COMMON_KERNEL_FOLDER/fs/"
+        cp "$SUSFS_KP/include/linux/"*.h "$COMMON_KERNEL_FOLDER/include/linux/"
+
+        SUSVER="$(grep '#define SUSFS_VERSION' "$COMMON_KERNEL_FOLDER/include/linux/susfs.h" | awk -F'"' '{print $2}')"
+        if [ -z "$SUSVER" ]; then
+          echo "::error::Could not read SUSFS_VERSION from include/linux/susfs.h"
+          exit 1
         fi
-        
-        case "$susfs_version" in
-          "v1.5.8")
-            if [ "${{ inputs.ksu_type }}" = "KSUN" ]; then
-              patch -p1 --forward --fuzz=3 < "$SUSFS_FOLDER/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" || true
-              patch -p1 --forward --fuzz=3 < "$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version/fix_apk_sign.c.patch"
-              patch -p1 --forward --fuzz=3 < "$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version/fix_core_hook.c.patch"
-              patch -p1 --forward --fuzz=3 < "$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version/fix_selinux.c.patch"
-              patch -p1 --forward --fuzz=3 < "$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version/fix_ksud.c.patch"
-            else
-              cd "$KSU_FOLDER"
-              patch -p1 --forward --fuzz=3 < "$SUSFS_FOLDER/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch"
-            fi
-            ;;
-          "v1.5.9"|"v1.5.10"|"v1.5.11"|"v1.5.12")
-            if [ "${{ inputs.ksu_type }}" = "KSUN" ]; then
-              cd "$KSUN_FOLDER"
-              patch -p1 --forward < "$SUSFS_FOLDER/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" || true
-              for file in $(find ./kernel -maxdepth 2 -name "*.rej" -printf "%f\n" | cut -d'.' -f1); do
-                echo "Patching file: $file.c with fix_$file.c.patch"
-                patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version/fix_$file.c.patch"
-              done
-              patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version/fix_kernel_compat.c.patch"
-            else
-              cd "$KSU_FOLDER"
-              patch -p1 --forward < "$SUSFS_FOLDER/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch"
-            fi
-            ;;
-          "v2.0.0")
-            if [ "${{ inputs.ksu_type }}" = "KSUN" ]; then
-              cd "$KSUN_FOLDER"
-              patch -p1 --forward < "$SUSFS_FOLDER/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" || true
-              for file in $(find ./kernel -maxdepth 2 -name "*.rej" -exec basename {} .rej \;); do
-                echo "Patching file: $file with fix_$file.patch"
-                patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version/fix_$file.patch"
-              done
-              echo "Patching Hook Mode!"
-              patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version/overwrite_hook_mode.patch"
-              echo "Patching KSU_TOOLKIT Support for SusFS kernel!"
-              patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version/ksu_toolkit.patch"
-              if [ "$KSUVER" -le 33095 ]; then
-                echo "Patching Multi-manager Support for SusFS kernel!"
-                patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version/multi_manager.patch"
+        echo "SUSVER=$SUSVER" >> "$GITHUB_ENV"
+        echo "SusFS version: $SUSVER"
+
+        # The fix set is keyed first by the enable patch it was built against, and
+        # only then by SUSFS version. susfs 9b0b13f rewrote
+        # kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch by 1315 lines and
+        # left SUSFS_VERSION on v2.4.0, so the version key selected a set built for
+        # a different patch and fix_selinux_hide.c.patch died mid-run on "Reversed
+        # (or previously applied)". A set declares the sums it fits in
+        # enable_patch.sha256; a declared match wins over any version match.
+        ENABLE_SHA="$(sha256sum "$SUSFS_KP/KernelSU/10_enable_susfs_for_ksu.patch" | awk '{print $1}')"
+        echo "enable patch sha256: $ENABLE_SHA"
+        FIXSET=""
+        for cand in $(ls -1 "$FIX_BASE" 2>/dev/null | sort -Vr || true); do
+          [ -f "$FIX_BASE/$cand/enable_patch.sha256" ] || continue
+          if awk '{print $1}' "$FIX_BASE/$cand/enable_patch.sha256" | grep -qxF "$ENABLE_SHA"; then
+            FIXSET="$cand"
+            echo "fix set $cand declares this enable patch"
+            break
+          fi
+        done
+        if [ -z "$FIXSET" ] && ls -1 "$FIX_BASE"/*/enable_patch.sha256 >/dev/null 2>&1; then
+          echo "::warning::No fix set declares enable-patch sha256 $ENABLE_SHA; susfs regenerated the enable patch without moving SUSFS_VERSION ($SUSVER). Falling back to the version key. If the patch run below dies on a reversed patch, refresh the set and declare the sum: echo '$ENABLE_SHA  # susfs <ref>' >> next/susfs_fix_patches/<set>/enable_patch.sha256"
+        fi
+        if [ -n "$FIXSET" ]; then
+          FIXDIR="$FIX_BASE/$FIXSET"
+          echo "fix set: next/susfs_fix_patches/$FIXSET (kernel_patches@${{ inputs.patches_ref || 'main' }})"
+        else
+          # The version fallback below stays for a susfs_ref pinned to a release whose
+          # enable patch no set has declared yet; susfs bumps SUSFS_VERSION on
+          # commits that change nothing this builder patches: v2.3.0 -> v2.4.0 moved
+          # only include/linux/susfs.h and ksu_module_susfs/module.prop, and still
+          # red-lined every KSUN target until a directory was copied by hand. So fall
+          # back to the newest fix set that is not NEWER than $SUSVER, and say so.
+          #
+          # Safe because this is not the last line of defence. A set that genuinely no
+          # longer fits still fails below: the per-reject fix_<base>.patch lookup, the
+          # -F0 patch calls, and the post-apply assertions (leftover .rej, missing
+          # ksu_handle_faccessat, raw close_fd, the hook Kbuild, SUSFS_POLICY coverage)
+          # all still have to pass. Dying here turned a version-string bump into a red
+          # matrix; it never caught a break those checks would have missed.
+          FIXSET="$SUSVER"
+          if [ ! -d "$FIX_BASE/$FIXSET" ]; then
+            FIXSET=""
+            # `|| true` so an empty grep does not trip pipefail.
+            cands="$(ls -1 "$FIX_BASE" 2>/dev/null | grep -xE 'v[0-9]+(\.[0-9]+)*' | sort -Vr || true)"
+            for cand in $cands; do
+              [ -d "$FIX_BASE/$cand" ] || continue
+              # cand <= SUSVER ?  awk, not `head -1`: sort|head can SIGPIPE under pipefail.
+              if [ "$(printf '%s\n%s\n' "$cand" "$SUSVER" | sort -V | awk 'NR==1')" = "$cand" ]; then
+                FIXSET="$cand"
+                break
               fi
-              if [ "$KSUVER" -ge 33068 ] && [ "$KSUVER" -lt 33070 ]; then
-                echo "Patching Multi-manager sepolicy Support for SusFS kernel!"
-                patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version/multi_sepolicy_fix.patch"
-              fi
-            else
-              cd "$KSU_FOLDER"
-              patch -p1 --forward < "$SUSFS_FOLDER/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" || true
+            done
+            if [ -z "$FIXSET" ]; then
+              echo "::error::No KernelSU-Next fix set at or below SUSFS $SUSVER in kernel_patches/next/susfs_fix_patches."
+              echo "::error::Present: $(ls "$FIX_BASE" | tr '\n' ' ')"
+              echo "::error::Build a $SUSVER fix set, or pin susfs_ref to a version that has one."
+              exit 1
             fi
-            ;;
-          "v2.1.0")
-            if [ "${{ inputs.ksu_type }}" = "KSUN" ]; then
-              cd "$KSUN_FOLDER"
-              patch -p1 --forward < "$SUSFS_FOLDER/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" || true
-              for file in $(find ./kernel -maxdepth 2 -name "*.rej" -exec basename {} .rej \;); do
-                echo "Patching file: $file with fix_$file.patch"
-                patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version/fix_$file.patch"
-              done
-              echo "Patching Hook Mode!"
-              patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version/overwrite_hook_mode.patch"
-              echo "Patching KSU_TOOLKIT Support for SusFS kernel!"
-              patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version/ksu_toolkit.patch"
-              if [ "$KSUVER" -le 33095 ]; then
-                echo "Patching Multi-manager Support for SusFS kernel!"
-                patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version/multi_manager.patch"
-              fi
-              if [ "$KSUVER" -ge 33068 ] && [ "$KSUVER" -lt 33070 ]; then
-                echo "Patching Multi-manager sepolicy Support for SusFS kernel!"
-                patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version/multi_sepolicy_fix.patch"
-              fi
-            else
-              cd "$KSU_FOLDER"
-              patch -p1 --forward < "$SUSFS_FOLDER/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" || true
-            fi
-            ;;
-          "v2.2.0"|"v2.3.0"|"v2.4.0")
-            if [ "${{ inputs.ksu_type }}" = "KSUN" ]; then
-              cd "$KSUN_FOLDER"
-              patch -p1 --forward < "$SUSFS_FOLDER/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" || true
-              for file in $(find ./kernel -maxdepth 2 -name "*.rej" -exec basename {} .rej \;); do
-                echo "Patching file: $file with fix_$file.patch"
-                patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version/fix_$file.patch"
-              done
-              echo "Patching Hook Mode!"
-              patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version/overwrite_hook_mode.patch"
-              echo "Patching KSU_TOOLKIT Support for SusFS kernel!"
-              patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version/ksu_toolkit.patch"
-            else
-              cd "$KSU_FOLDER"
-              patch -p1 --forward < "$SUSFS_FOLDER/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" || true
-            fi
-            ;;
-          *)
-            echo "::error::Unsupported SUSFS version: $susfs_version"
+            echo "::warning::No KernelSU-Next fix set for SUSFS $SUSVER; falling back to $FIXSET, the newest at or below it. If this build fails below, $SUSVER moved something real and the set needs refreshing."
+          fi
+          FIXDIR="$FIX_BASE/$FIXSET"
+          echo "fix set: next/susfs_fix_patches/$FIXSET (kernel_patches@${{ inputs.patches_ref || 'main' }})"
+        fi
+
+        # ---- KernelSU-Next side -------------------------------------------
+        cd "$KSU_FOLDER"
+
+        # A fix set is keyed on the susfs enable patch, but it is written against a
+        # particular KernelSU-Next tree as well -- the fix patches land on files the
+        # enable patch only half-touched, so their context is KSUN content. That
+        # second dependency had no key, and a KSUN-side move surfaced as a bare
+        # "Hunk #N FAILED" naming neither cause (run 43742890550: pinned KSUN
+        # a1289e4b lacked ksu_selinux_hide_keep_backup, which the v2.4.0-9b0b13f set
+        # expects to delete, so fix_selinux_hide.c.patch died at hunk 1).
+        # ksun_files.sha256 records the sum of every file the set patches, taken AT
+        # THIS POINT -- i.e. KernelSU-Next as the builder has it, after the NoMount
+        # _hook/cloak stack (which rewrites kernel/Kbuild and feature/selinux_hide.c
+        # via git apply, printing no "patching file" line) and after the apk-scan
+        # fix. NOT a pristine `git clone`: baselining from upstream makes this warn
+        # on every build, which is worse than no check. That is the right key anyway
+        # -- what decides whether the fix patches apply is the tree the enable patch
+        # actually sees. Regenerate with the block this prints on mismatch.
+        # A mismatch is only a warning: a set often still fits a file that moved. It
+        # is quoted back if a fix patch actually fails.
+        KSUN_DRIFT=""
+        KSUN_BASE="$FIXDIR/ksun_files.sha256"
+        if [ -f "$KSUN_BASE" ]; then
+          while read -r want path; do
+            case "$want" in ''|\#*) continue ;; esac
+            [ -n "$path" ] || continue
+            if [ ! -f "$path" ]; then KSUN_DRIFT="$KSUN_DRIFT $path(missing)"; continue; fi
+            got="$(sha256sum "$path" | awk '{print $1}')"
+            [ "$got" = "$want" ] || KSUN_DRIFT="$KSUN_DRIFT $path"
+          done < "$KSUN_BASE"
+          if [ -n "$KSUN_DRIFT" ]; then
+            echo "::warning::fix set $FIXSET was built against different KernelSU-Next content for:$KSUN_DRIFT (KSU ${KSU_COMMIT_SHA:-unknown}). Harmless unless the matching fix patch fails below."
+            # Print the live sums so the baseline can be refreshed from a real run
+            # instead of guessed from upstream -- see the note above.
+            echo "-- current sums, to refresh next/susfs_fix_patches/$FIXSET/ksun_files.sha256:"
+            awk '{print $2}' "$KSUN_BASE" | grep -v '^$' | while read -r p; do
+              [ -f "$p" ] && sha256sum "$p" | sed 's/^/     /'
+            done
+          else
+            echo "-- KernelSU-Next baseline matches fix set $FIXSET ($(grep -cv '^#' "$KSUN_BASE") files)"
+          fi
+        else
+          # Informational, not a warning: the older sets (v1.5.8 .. v2.3.0) have no
+          # baseline and never will, and warning on each would be noise on every build.
+          echo "-- fix set $FIXSET has no ksun_files.sha256; KernelSU-Next-side drift will not be named"
+        fi
+
+        patch -p1 --forward < "$SUSFS_KP/KernelSU/10_enable_susfs_for_ksu.patch" || true
+
+        rejects="$(find ./kernel -maxdepth 2 -name '*.rej' | sort)"
+        if [ -z "$rejects" ]; then
+          echo "-- the enable patch applied cleanly; no fix patches needed"
+        else
+          echo "-- rejected by the enable patch:"
+          echo "$rejects" | sed 's/^/     /'
+        fi
+        for rej in $rejects; do
+          base="$(basename "$rej" .rej)"
+          fix="$FIXDIR/fix_$base.patch"
+          if [ ! -f "$fix" ]; then
+            echo "::error::$base was rejected and fix_$base.patch is not in the $FIXSET fix set."
+            echo "::error::KernelSU-Next moved under SUSFS $SUSVER; refresh the fix set before building."
             exit 1
-            ;;
-        esac
+          fi
+          echo "-- fix_$base.patch"
+          # `patch --forward` exits 1 on an already-applied patch as well as on a
+          # real reject, and it skips every hunk in the file either way -- which is
+          # how one already-applied hunk drops the hunks that still matter. Name the
+          # case rather than let set -e print a bare patch log and nothing else.
+          if ! out="$(patch -p1 --forward -F0 < "$fix" 2>&1)"; then
+            echo "$out"
+            # Name the KernelSU-Next side when the baseline already flagged this file;
+            # otherwise this reads as a susfs problem and sends you to the wrong repo.
+            for drifted in $KSUN_DRIFT; do
+              case "$drifted" in
+                "$base"|*/"$base")
+                  echo "::error::$base differs from the KernelSU-Next content fix set $FIXSET was built against -- this is KSUN-side drift, not susfs."
+                  echo "::error::You are on KSU ${KSU_COMMIT_SHA:-unknown}. Either refresh fix_$base.patch against it and update ksun_files.sha256, or set ksu_options to the revision the set targets (see the header of $KSUN_BASE)."
+                  ;;
+              esac
+            done
+            if printf '%s' "$out" | grep -q 'Reversed (or previously applied)'; then
+              echo "::error::fix_$base.patch is already applied -- susfs now does this itself."
+              echo "::error::The enable patch changed (sha256 $ENABLE_SHA) and fix set $FIXSET no longer fits."
+              echo "::error::Refresh the set, then declare the sum: echo '$ENABLE_SHA  # susfs <ref>' >> next/susfs_fix_patches/<set>/enable_patch.sha256"
+            fi
+            exit 1
+          fi
+          echo "$out"
+          rm -f "$rej"
+        done
 
-        cd "$COMMON_KERNEL_FOLDER"
+        echo "-- overwrite_hook_mode.patch"
+        patch -p1 --forward < "$FIXDIR/overwrite_hook_mode.patch"
+        echo "-- ksu_toolkit.patch"
+        patch -p1 --forward < "$FIXDIR/ksu_toolkit.patch"
 
-        COMPAT_PY="${GITHUB_WORKSPACE}/action-source/scripts/kernel_fix_patches/apply_kernel_compat.py"
-        # Outside the kernel tree so git clean / repo sync cannot wipe it.
-        COMPAT_STATE="${RUNNER_TEMP}/susfs-compat-state-${ANDROID_VER}-${KERNEL_VER}.json"
+        # KernelSU-Next's volume-up fastbootd rescue (b810f4c6) calls
+        # ksu_stop_input_hook_runtime(), which the enable patch deletes with the
+        # kprobe input hook. Repaired only while that call is left dangling.
+        f=kernel/runtime/ksud_integration.c
+        if grep -q 'ksu_stop_input_hook_runtime();' "$f" && ! grep -rq --include='*.[ch]' 'ksu_stop_input_hook_runtime(void)' kernel; then
+          if [ ! -f "$FIXDIR/fastbootd_input_hook.patch" ]; then
+            echo "::error::$f calls the removed ksu_stop_input_hook_runtime() and fix set $FIXSET has no fastbootd_input_hook.patch."
+            exit 1
+          fi
+          echo "-- fastbootd_input_hook.patch"
+          patch -p1 --forward -F0 < "$FIXDIR/fastbootd_input_hook.patch"
+          if grep -q 'ksu_stop_input_hook_runtime();' "$f"; then
+            echo "::error::$f still calls the removed ksu_stop_input_hook_runtime(). The repair did not take."
+            exit 1
+          fi
+        fi
 
-        KMI="${ANDROID_VER}-${KERNEL_VER}"
-        SUBLEVEL="${TKERNEL_VER##*.}"
-        MAIN_PATCH="$SUSFS_FOLDER/kernel_patches/50_add_susfs_in_${SUSFS_KERNEL_BRANCH}.patch"
-
-        if ! [[ "$SUBLEVEL" =~ ^[0-9]+$ ]]; then
-          echo "ERROR: could not parse SUBLEVEL from TKERNEL_VER=$TKERNEL_VER" >&2
+        # The enable patch rewrites KernelSU's ksu_close_fd() wrapper -- a plain
+        # close(2) syscall, valid on every version -- into the raw close_fd(),
+        # which the kernel only grew in 5.11. On 5.10 that is an implicit
+        # declaration and -Werror kills the build. preinit.c does NOT reject, so
+        # no per-rejected-file fix patch can ever carry this; it is repaired
+        # unconditionally and asserted, so the day upstream fixes it the patch
+        # simply has nothing to do.
+        if grep -qE '^[[:space:]]+close_fd\(' kernel/preinit/preinit.c; then
+          echo "-- preinit_close_fd.patch"
+          patch -p1 --forward -F0 < "$FIXDIR/preinit_close_fd.patch"
+        else
+          echo "-- preinit.c already uses ksu_close_fd; nothing to repair"
+        fi
+        if grep -qE '^[[:space:]]+close_fd\(' kernel/preinit/preinit.c; then
+          echo "::error::preinit.c still calls the raw close_fd(), which does not exist before 5.11. The repair did not take."
           exit 1
         fi
 
-        echo "KMI=$KMI SUBLEVEL=$SUBLEVEL"
-
-        python3 "$COMPAT_PY" --stage 1 --root "$COMMON_KERNEL_FOLDER" --kmi "$KMI" --sublevel "$SUBLEVEL" --soc "$OP_SOC" --state "$COMPAT_STATE"
-
-        # Stays in the workflow: Python never invokes `patch`.
-        if [ "$ANDROID_VER" = "android15" ] && [ "$KERNEL_VER" = "6.6" ]; then
-          if ! grep -qxF 'extern void __fold_filemap_fixup_entry(struct vma_iterator *iter, unsigned long *end);' \
-              ./include/linux/page_size_compat.h; then
-            patch -p1 --forward --batch --fuzz=0 \
-              < "$KERNEL_PATCHES_FOLDER/common/backports/fold_fixup_entries.patch"
-          fi
+        # The fix set takes KernelSU-Next's own hook subsystem out of the Kbuild
+        # because the kernel-side patch below supplies inline hooks instead. If
+        # both were live the syscall entries would be hooked twice.
+        if grep -q 'hook/syscall_hook_manager\.o' kernel/Kbuild; then
+          echo "::error::kernel/Kbuild still builds the KernelSU-Next hook subsystem after the fix set; inline and manual hooks would both be live."
+          exit 1
         fi
 
-        can_apply() {
-          patch --dry-run --forward --batch -p1 < "$1" >/tmp/susfs-dryrun.log 2>&1
-        }
+        left="$(find ./kernel -maxdepth 2 -name '*.rej' | sort)"
+        if [ -n "$left" ]; then
+          echo "::error::KernelSU-Next rejects left after the fix set:"
+          echo "$left" | sed 's/^/     /'
+          exit 1
+        fi
+        find . -name '*.orig' -delete
 
-        # 1. Clean any stale reject or backup files
-        find . -name "*.rej" -o -name "*.orig" -delete
+        # susfs's enable patch is the last writer of kernel/selinux/rules.c: it
+        # reverts KernelSU's generation tracking (reset_avc_cache(u32 seqno) ->
+        # reset_avc_cache(), both pol->latest_granting bumps dropped) and so puts
+        # the policyload=0 tell back after the _hook step has run. _hook therefore
+        # defers fix_selinux_seqno to here, and assert-config refuses to end a
+        # build where this line never ran.
+        bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/apply_nomount_stack.sh" seqno
 
-        # 2. Try applying MAIN_PATCH cleanly
-        if can_apply "$MAIN_PATCH"; then
-          echo "Main SUSFS patch applies cleanly."
-          patch --forward --batch --no-backup-if-mismatch -p1 < "$MAIN_PATCH"
-        else
-          echo "Main SUSFS patch has conflicts; checking for companion fix patch..."
-          cat /tmp/susfs-dryrun.log >&2
+        # ---- kernel side ---------------------------------------------------
+        # The shared driver does the whole job: it dry-runs the susfs kernel
+        # patch, hands every rejected hunk to susfs_patch_surgery.py to be
+        # re-anchored by the content it adds, applies the remainder, and asserts
+        # the result. It is written to run on a tree that ALREADY carries
+        # NoMount, which is why the NoMount steps come first.
+        bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/apply_susfs_kernel.sh"
 
-          FIX_PATCH="$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version/fix_50_add_susfs_in_${SUSFS_KERNEL_BRANCH}.patch"
-
-          if [ ! -f "$FIX_PATCH" ]; then
-            echo "ERROR: Main SUSFS patch failed and no companion fix patch found at: $FIX_PATCH" >&2
-            exit 1
-          fi
-
-          echo "Found companion fix patch: $FIX_PATCH"
-          echo "Applying main SUSFS patch (applying successful hunks)..."
-          patch --forward --batch --no-backup-if-mismatch -p1 < "$MAIN_PATCH" || true
-
-          echo "Applying companion fix patch to resolve rejected hunks..."
-          if ! patch --forward --batch --no-backup-if-mismatch -p1 < "$FIX_PATCH"; then
-            echo "ERROR: Companion fix patch failed to apply!" >&2
-            exit 1
-          fi
-
-          # 3. Extract the list of files modified by FIX_PATCH
-          FIXED_FILES=$(grep -E '^\+\+\+ ' "$FIX_PATCH" | awk '{print $2}' | sed -E 's/^[ab]\///')
-
-          # 4. Verify that every .rej file created by MAIN_PATCH was resolved by FIX_PATCH
-          UNRESOLVED=0
-          while IFS= read -r rej_file; do
-            [ -z "$rej_file" ] && continue
-            target_file="${rej_file#./}"
-            target_file="${target_file%.rej}"
-
-            if echo "$FIXED_FILES" | grep -Fxq "$target_file"; then
-              echo "  -> Reject in $target_file resolved by fix patch; removing $rej_file"
-              rm -f "$rej_file"
-            else
-              echo "ERROR: Unresolved reject in $target_file was NOT covered by fix patch!" >&2
-              cat "$rej_file" >&2
-              UNRESOLVED=1
-            fi
-          done < <(find . -name "*.rej")
-
-          if [ "$UNRESOLVED" -ne 0 ]; then
-            echo "ERROR: Build aborted due to unhandled patch rejections." >&2
-            exit 1
-          fi
-
-          echo "All rejected hunks successfully resolved by companion fix patch!"
+        # susfs 9b0b13f moved KernelSU's setprocattr hook into
+        # security/selinux/hooks.c and reduced selinux_hide.c to a shell, which
+        # deletes the function the KernelSU-side timing probe lives in. postsusfs
+        # re-applies the equalisation there when that tree shape is present and is
+        # a no-op when it is not; the verify after it refuses a build where
+        # NEITHER hook carries a probe, so the DANGER row cannot ship silently.
+        if [ "${OP_NMS}" = true ]; then
+          bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/apply_nomount_stack.sh" postsusfs
+          bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/apply_nomount_stack.sh" verify
         fi
 
-        python3 "$COMPAT_PY" --stage 2 --root "$COMMON_KERNEL_FOLDER" --kmi "$KMI" --sublevel "$SUBLEVEL" --soc "$OP_SOC" --state "$COMPAT_STATE"
+        cd "$COMMON_KERNEL_FOLDER"
+        if ! grep -q 'ksu_handle_faccessat' fs/open.c; then
+          echo "::error::fs/open.c has no ksu_handle_faccessat after the SUSFS kernel patch; the inline hooks did not land."
+          exit 1
+        fi
 
-        patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/hide_adb_jdwp_sockets.patch"
+        # What we set each SUSFS option to. Checked against the options the tree
+        # actually defines rather than trusted: an option that appears upstream
+        # and is not listed here takes its own Kconfig default silently, and one
+        # that disappears leaves a line in gki_defconfig that still reads as
+        # enabled while olddefconfig drops it. Both have happened.
+        declare -A SUSFS_POLICY=(
+          [KSU_SUSFS]=y
+          [KSU_SUSFS_SUS_PATH]=y
+          [KSU_SUSFS_SUS_MOUNT]=y
+          [KSU_SUSFS_SUS_KSTAT]=y
+          [KSU_SUSFS_SUS_MAP]=y
+          [KSU_SUSFS_OPEN_REDIRECT]=y
+          [KSU_SUSFS_SPOOF_UNAME]=y
+          [KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG]=y
+          # susfs eb82180 strips these at link time by name PREFIX; its list has a
+          # bare "g", which drops ~2k kernel g* symbols (OPlus kprobes, oops traces).
+          [KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS]=n
+          [KSU_SUSFS_ENABLE_LOG]=y
+          # Added by susfs on 2026-11-01, upstream default y. Hides user-defined
+          # uids from getpriority/setpriority/ioprio_get/ioprio_set for uid >=
+          # 10000 -- the same oracle NoMount already closes with uidconceal and
+          # the fgetpriority LKM. A second filter on those four syscalls is
+          # duplicate coverage, and two independent hooks on one statement is the
+          # collision class that costs the most to debug, so NoMount keeps it.
+          [KSU_SUSFS_PRIORITY_UID_FILTER]=n
+        )
+        defined="$(grep -oE '^config KSU_SUSFS[A-Z_]*' "$KSU_FOLDER/kernel/Kconfig" | awk '{print $2}' | sort -u)"
+        listed="$(printf '%s\n' "${!SUSFS_POLICY[@]}" | sort)"
+        undecided="$(comm -13 <(echo "$listed") <(echo "$defined"))"
+        vanished="$(comm -23 <(echo "$listed") <(echo "$defined"))"
+        if [ -n "$undecided" ]; then
+          echo "::error::SUSFS $SUSVER defines options this builder has no setting for, so they would take their Kconfig default:"
+          echo "$undecided" | sed 's/^/     /'
+          echo "::error::Add each one to SUSFS_POLICY in this step with an explicit y or n."
+          exit 1
+        fi
+        if [ -n "$vanished" ]; then
+          echo "::error::This builder sets SUSFS options that $SUSVER no longer defines; they would sit in gki_defconfig reading as enabled:"
+          echo "$vanished" | sed 's/^/     /'
+          echo "::error::Drop each one from SUSFS_POLICY in this step."
+          exit 1
+        fi
 
-        echo "✅ SUSFS patches applied"
-        
         echo "Add SUSFS Configuration Settings"
-        cat >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig" <<EOF
-        CONFIG_KSU_SUSFS=y
-        CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y
-        CONFIG_KSU_SUSFS_SUS_PATH=y
-        CONFIG_KSU_SUSFS_SUS_MOUNT=y
-        CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y
-        CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y
-        CONFIG_KSU_SUSFS_SUS_KSTAT=y
-        CONFIG_KSU_SUSFS_SUS_OVERLAYFS=n
-        CONFIG_KSU_SUSFS_TRY_UMOUNT=y
-        CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y
-        CONFIG_KSU_SUSFS_SPOOF_UNAME=y
-        CONFIG_KSU_SUSFS_ENABLE_LOG=y
-        CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
-        CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
-        CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
-        CONFIG_KSU_SUSFS_SUS_MAP=y
-        CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
-        CONFIG_KSU_SUSFS_SUS_SU=n
-        EOF
-        
+        for sym in $listed; do
+          echo "CONFIG_${sym}=${SUSFS_POLICY[$sym]}"
+        done | tee -a "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig" | sed 's/^/  /'
+
+        # The build step re-checks these after olddefconfig, from this one list.
+        susfs_required=""
+        for sym in $listed; do
+          if [ "${SUSFS_POLICY[$sym]}" = "y" ]; then
+            susfs_required="$susfs_required CONFIG_$sym"
+          fi
+        done
+        echo "SUSFS_REQUIRED_SYMS=${susfs_required# }" >> "$GITHUB_ENV"
+
+        echo "$SUSVER" >> "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt"
+
+        # The whole point of patching SUSFS in AFTER NoMount: prove the cloaks
+        # are still there rather than assuming it. Every family joins through a
+        # weak extern and unconditional obj-y, so a subset links and boots while
+        # hiding less than it claims -- re-verifying is the only thing that
+        # catches a susfs hunk having displaced one of them.
+        if [ "${OP_NMS}" = true ]; then
+          bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/apply_nomount_stack.sh" verify
+        fi
+
+        echo "✅ SUSFS $SUSVER applied"
+        echo "::endgroup::"
+
+    # seqno and postsusfs settle the deferrals the NoMount steps record, and both
+    # live inside "Apply SUSFS" -- so with susfs_ref empty they never ran and
+    # assert-config refused the build with three guards unplaced (seen on a fork;
+    # our own dispatches all use susfs_ref=auto). Each subcommand checks its own
+    # deferral state, so nothing already placed is touched twice. Kept separate
+    # rather than hoisted: seqno must follow the SUSFS enable patch.
+    - name: Settle deferred NoMount guards (no SUSFS)
+      if: ${{ env.OP_NMS == 'true' && env.SUSFS_ON != 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Settle deferred NoMount guards"
+        bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/apply_nomount_stack.sh" seqno
+        bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/apply_nomount_stack.sh" postsusfs
+        bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/apply_nomount_stack.sh" verify
+        echo "::endgroup::"
+
+    - name: Keep app seccomp filters when KSU grants root
+      shell: bash
+      run: |
+        echo "::group::Keep app seccomp filters"
+        set -euo pipefail
+        python3 "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/fix_ksu_app_profile_seccomp.py" "$KSU_FOLDER"
         echo "::endgroup::"
 
     - name: Add BBG
@@ -1298,26 +1668,8 @@ runs:
         fi
         echo "CONFIG_BBG=y" >> common/arch/arm64/configs/gki_defconfig
         sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' common/security/Kconfig
-        
-        case "$OP_BRANCH" in
-          wild/sm8850|wild/sm8845)
-            echo "Applying BBG efisp abl whitelist patch"
-            patch -p1 < "$KERNEL_PATCHES_FOLDER/common/bbg/0001-Enable-abl-and-efisp-flashing-for-efisp-exploit-devices.patch"
-          ;;
-        esac
-        
-        echo "✅ BBG LSM added"
-        echo "::endgroup::"
 
-    - name: Apply KSU Hooks
-      shell: bash
-      if: ${{ env.NEED_HOOKS == 'true' }}
-      run: |
-        set -euo pipefail
-        echo "::group::Apply KSU hooks"
-        cd "$COMMON_KERNEL_FOLDER"
-        patch -p1 < "$KERNEL_PATCHES_FOLDER/next/scope_min_manual_hooks_v1.4.patch"
-        echo "✅ KSU hooks applied"
+        echo "✅ BBG LSM added"
         echo "::endgroup::"
 
     - name: Apply Other Patches
@@ -1334,18 +1686,32 @@ runs:
         else
           echo "Kernel >= $MIN_VERSION, skipping ptrace patch"
         fi
+
+        patch -p1 --forward -F3 < "$BOUTEILLE_KERNEL_PATCHES_FOLDER/common/ktime_get_warn_once.patch"
+        grep -q "WARN_ON_ONCE(timekeeping_suspended)" kernel/time/timekeeping.c
         
         if [ "$OP_HMBIRD" = true ]; then
           echo "Patching hmbird!"
           HMBIRD_MODEL=$(echo "$OP_MODEL" | sed 's/-[0-9]\+\.[0-9]\+\.[0-9]\+$//')
           case "$OP_MODEL" in
-            OP-ACE-5-ULTRA-6.6.50|OP-ACE-5-PRO-6.6.30|OP13-6.6.30|OP13-CPH-6.6.56|OP13S-6.6.89|OP13T-6.6.89|OP13-6.6.89|OP-ACE-5-PRO-6.6.89|OP-PAD-2-PRO-6.6.89|OP-PAD-3-SM8750-6.6.89|OP-ACE-5-ULTRA-6.6.89|OP-ACE-6-6.6.89)
+            OP-ACE-5-ULTRA-6.6.50|OP-ACE-5-PRO-6.6.30|OP13-6.6.30|OP13-CPH-6.6.56|OP13T-6.6.89|OP13-6.6.89|OP-ACE-5-PRO-6.6.89)
               FENGCHI_DIR="$KERNEL_PATCHES_FOLDER/oneplus/hmbird/deprecated" ;;
             *)
               FENGCHI_DIR="$KERNEL_PATCHES_FOLDER/oneplus/hmbird" ;;
           esac
-          dos2unix "$FENGCHI_DIR/fengchi_${HMBIRD_MODEL}_${OP_OS_VERSION}.patch"
-          patch -p1 -F 3 < "$FENGCHI_DIR/fengchi_${HMBIRD_MODEL}_${OP_OS_VERSION}.patch"
+          FENGCHI_PATCH="$FENGCHI_DIR/fengchi_${HMBIRD_MODEL}_${OP_OS_VERSION}.patch"
+          dos2unix "$FENGCHI_PATCH"
+
+          FENGCHI_PATCH_FIXED="$(mktemp)"
+          awk '
+            function flush(){ if (buf != "" && buf !~ /ANDROID_KABI_USE\(1, unsigned long sched_prop\)/) printf "%s", buf; buf="" }
+            /^@@ /{ flush(); buf=$0 ORS; next }
+            /^diff --git/{ flush(); print; next }
+            { if (buf=="") print; else buf=buf $0 ORS }
+            END{ flush() }
+          ' "$FENGCHI_PATCH" > "$FENGCHI_PATCH_FIXED"
+          FENGCHI_PATCH="$FENGCHI_PATCH_FIXED"
+          patch -p1 -F 3 < "$FENGCHI_PATCH"
           dos2unix "$KERNEL_PATCHES_FOLDER/oneplus/hmbird/overwriter.patch"
           patch -p1 -F 3 < "$KERNEL_PATCHES_FOLDER/oneplus/hmbird/overwriter.patch"
           chmod +x ./drivers/of/overwriter/overwrite_configs/convert_configs.sh
@@ -1354,99 +1720,6 @@ runs:
         else
           echo "Hmbird not enabled, skipping fengchi patch"
         fi
-
-        echo "Patching module intercept and overlay mechanism"
-        patch -p1 < "$KERNEL_PATCHES_FOLDER/oneplus/module_overlay/0001-module-Add-module-intercept-and-overlay-mechanism-$ANDROID_VER-$KERNEL_VER.patch"
-        if [ -d "$COMMON_KERNEL_FOLDER/kernel/module/module_overlay/" ]; then
-          chmod +x ./kernel/module/module_overlay/convert_overlay.sh
-        elif [ -d "$COMMON_KERNEL_FOLDER/kernel/module_overlay/" ]; then
-          chmod +x ./kernel/module_overlay/convert_overlay.sh
-        fi
-
-        copied_modules=""
-        SOC="${OP_BRANCH#*/}"
-
-        declare -A selected_file=()
-        declare -A selected_priority=()
-        selected_count=0
-        
-        # Define suffixes in order of priority (1 to 7)
-        suffixes=(
-          "_${OP_MODEL}_${OP_OS_VERSION}_${KERNEL_FULL_VER}.ko"
-          "_${SOC}_${OP_OS_VERSION}_${KERNEL_FULL_VER}.ko"
-          "_${OP_MODEL}_${OP_OS_VERSION}.ko"
-          "_${SOC}_${OP_OS_VERSION}.ko"
-          "_${OP_MODEL}.ko"
-          "_${SOC}.ko"
-          "_${KERNEL_FULL_VER}.ko"
-        )
-
-        while IFS= read -r -d '' file; do
-          filename="${file##*/}"
-          module_name=""
-          priority=0
-          
-          exact_module_name=$(modinfo -F name "$file" 2>/dev/null)
-
-          # Evaluate priorities by iterating through the ordered suffixes
-          for i in "${!suffixes[@]}"; do
-            suffix="${suffixes[$i]}"
-            if [[ "$filename" == *"$suffix" ]]; then
-              extracted_name="${filename%"$suffix"}"
-              extracted_normalized="${extracted_name//-/_}"
-
-              if [[ "$extracted_normalized" == "$exact_module_name" ]]; then
-                module_name="$extracted_name"
-                priority=$((i + 1))
-              fi
-              
-              break # Match found, stop checking lower priorities
-            fi
-          done
-          
-          # File did not match any supported naming pattern.
-          [[ -n "$module_name" ]] || continue
-
-          if [[ -z "${selected_priority[$module_name]+exists}" ]]; then
-            echo "New module: $file"
-            selected_file["$module_name"]="$file"
-            selected_priority["$module_name"]="$priority"
-            selected_count=$((selected_count + 1))
-          elif (( priority < selected_priority["$module_name"] )); then
-            echo "Existing module: $file ; replace with a higher-priority variant."
-            selected_file["$module_name"]="$file"
-            selected_priority["$module_name"]="$priority"
-          fi
-        done < <(find "$KERNEL_PATCHES_FOLDER/oneplus/module_overlay/modules/" -type f -name '*.ko' -print0)
-
-        if (( selected_count == 0 )); then
-          echo "No matching kernel modules found."
-        fi
-        
-        for module_name in "${!selected_file[@]}"; do
-          file="${selected_file[$module_name]}"
-          priority="${selected_priority[$module_name]}"
-          echo "Copying module '$module_name' priority=$priority: $file"
-
-          dest_path=""
-          if [ -d "$COMMON_KERNEL_FOLDER/kernel/module/module_overlay/modules/" ]; then
-            dest_path="$COMMON_KERNEL_FOLDER/kernel/module/module_overlay/modules/${module_name}.ko"
-          elif [ -d "$COMMON_KERNEL_FOLDER/kernel/module_overlay/modules/" ]; then
-            dest_path="$COMMON_KERNEL_FOLDER/kernel/module_overlay/modules/${module_name}.ko"
-          fi
-          
-          if [ -n "$dest_path" ]; then
-            cp -v -- "$file" "$dest_path"
-          fi
-          
-          if [ -z "$copied_modules" ]; then
-            copied_modules="$dest_path"
-          else
-            copied_modules="$copied_modules:$dest_path"
-          fi
-        done
-
-        echo "CCACHE_EXTRAFILES=$copied_modules" >> "$GITHUB_ENV"
         
         echo "✅ Other patches applied"
         echo "::endgroup::"
@@ -1486,9 +1759,7 @@ runs:
         fi
         patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/minimise_wakeup_time.patch"
         patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/int_sqrt.patch"
-        if [ "$OP_BBR" = "false" ] && [ "$OP_BBR3" = "false" ]; then
-          patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/force_tcp_nodelay.patch"
-        fi
+        patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/force_tcp_nodelay.patch"
         patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/reduce_gc_thread_sleep_time.patch"
         patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/add_timeout_wakelocks_globally.patch"
         patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/f2fs_reduce_congestion.patch"
@@ -1540,20 +1811,9 @@ runs:
         BRANCH_SUFFIX=$(basename "$OP_BRANCH")
         
         NTSYNC_PATCH=""
-        case "$OP_MODEL" in
-          OP10r|OP-ACE-2-5.10.209|OP-ACE-2V-5.10.209|OP-PAD-MT6983-5.10.209|\
-          OP10pro-5.10.209|OP10t-5.10.209|OP-ACE-5.10.209|OP11r-5.10.209|\
-          OP-NORD-3-5.10.209|OP-ACE-RACE-5.10.209)
-            if [[ "$OP_OS_VERSION" == "A15" ]]; then
-              NTSYNC_PATCH="$NTSYNC_FOLDER/ntsync_compat_android12-5.10_A14.patch"
-            fi
-            ;;
-        esac
-        if [ -n "$NTSYNC_PATCH" ]; then
-          if [ ! -f "$NTSYNC_PATCH" ]; then
-            echo "::error::NTSync compat patch not found for ${OP_MODEL}: $(basename $NTSYNC_PATCH)"
-            exit 1
-          fi
+        if [ "$KERNEL_VER" = 6.18 ]; then
+          # in-tree since 6.14; ntsync_base adds the /dev/ntsync permissions apps need
+          echo "6.18 carries ntsync, no compat patch"
         elif [ -f "$NTSYNC_FOLDER/ntsync_compat_${GKI_KEY}_${OP_OS_VERSION}.patch" ]; then
           NTSYNC_PATCH="$NTSYNC_FOLDER/ntsync_compat_${GKI_KEY}_${OP_OS_VERSION}.patch"
         elif [ -f "$NTSYNC_FOLDER/ntsync_compat_${GKI_KEY}.patch" ]; then
@@ -1563,15 +1823,16 @@ runs:
           exit 1
         fi
         
-        echo "Using patch: $(basename $NTSYNC_PATCH)"
-        if [ "$ANDROID_VER" = "android16" ] && [ "$KERNEL_VER" = "6.12" ]; then
-          echo "Removing pre-existing ntsync files for android16-6.12"
+        if [ "$GKI_KEY" = android16-6.12 ] || [ "$KERNEL_VER" = 6.18 ]; then
+          echo "Removing pre-existing ntsync files for $GKI_KEY"
           rm -f include/uapi/linux/ntsync.h
           rm -f drivers/misc/ntsync.c
         fi
         
-        echo "Patching $(basename $NTSYNC_PATCH)!"
-        patch -p1 --forward < "$NTSYNC_PATCH"
+        if [ -n "$NTSYNC_PATCH" ]; then
+          echo "Patching $(basename $NTSYNC_PATCH)!"
+          patch -p1 --forward < "$NTSYNC_PATCH"
+        fi
         echo "Patching ntsync_base!"
         patch -p1 --forward < "$NTSYNC_FOLDER/ntsync_base.patch"
         cat >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig" <<EOF
@@ -1618,6 +1879,9 @@ runs:
         CONFIG_TCP_CONG_BBR=y
         EOF
 
+        echo "✅ BBR patches applied"
+        echo "::endgroup::"
+
     - name: Apply BBRv3
       if: ${{ env.OP_BBR3 == 'true' }}
       shell: bash
@@ -1625,20 +1889,92 @@ runs:
         set -euo pipefail
         echo "::group::Apply BBRv3 patches"
         cd "$COMMON_KERNEL_FOLDER"
+
         cat >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig" <<EOF
         CONFIG_TCP_CONG_ADVANCED=y
         CONFIG_TCP_CONG_BBR3=y
         EOF
-        patch -p1 < "$KERNEL_PATCHES_FOLDER/common/bbrv3/0001-net-tcp-backport-BBRv3-to-$ANDROID_VER-$KERNEL_VER.patch"
-        
-        if [ "${{ env.ANDROID_VER }}" = "android12" ] && [ "${{ env.KERNEL_VER }}" = "5.10" ]; then
-          if ! grep -qF 'int proc_dou8vec_minmax(' ./include/linux/sysctl.h; then
-            patch -p1 < "$KERNEL_PATCHES_FOLDER/common/bbrv3/sysctl_add_proc_dou8vec_minmax.patch"
-            patch -p1 < "$KERNEL_PATCHES_FOLDER/common/bbrv3/sysctl_fix_data-races_in_proc_dou8vec_minmax.patch"
-          fi
+
+        BBR3_DIR="${BOUTEILLE_BBR3_PATCHES_FOLDER:-$GITHUB_WORKSPACE/bouton_kernel_patches/common/bbrv3}"
+
+        if [ ! -d "$BBR3_DIR" ]; then
+          echo "::error::Bouteillepleine BBRv3 patch directory not found: $BBR3_DIR"
+          exit 1
         fi
+
+        MAIN_PATCH="$BBR3_DIR/0001-net-tcp-backport-BBRv3-to-$ANDROID_VER-$KERNEL_VER.patch"
+        DEBUGFS_PATCH="$BBR3_DIR/0002-net-tcp-bbr3-add-debugfs-diagnostics-and-runtime-tunables.patch"
+
+        if [ ! -f "$MAIN_PATCH" ]; then
+          echo "::error::BBRv3 patch not found for $ANDROID_VER-$KERNEL_VER"
+          echo "Expected: $MAIN_PATCH"
+          echo ""
+          echo "Available BBRv3 patches:"
+          find "$BBR3_DIR" -maxdepth 1 -type f -name "*.patch" -print | sort
+          exit 1
+        fi
+
+        echo "Using BBRv3 source: Bouteillepleine/kernel_patches"
+        echo "Patch directory: $BBR3_DIR"
+        echo "Applying main patch: $(basename "$MAIN_PATCH")"
+        patch -p1 < "$MAIN_PATCH"
+
+        # 6.18 carries the 6.12 tcp_bbr3.c, so it takes the same 0002 and 0003.
+        BBR3_612=false
+        case "$ANDROID_VER-$KERNEL_VER" in android16-6.12|android17-6.18) BBR3_612=true ;; esac
+
+        if [ "$BBR3_612" = true ]; then
+          if [ ! -f "$DEBUGFS_PATCH" ]; then
+            echo "::error::Required BBRv3 debugfs/tunables patch missing for $ANDROID_VER-$KERNEL_VER"
+            echo "Expected: $DEBUGFS_PATCH"
+            exit 1
+          fi
+
+          echo "Applying 6.12/6.18 debugfs/tunables patch: $(basename "$DEBUGFS_PATCH")"
+          patch -p1 < "$DEBUGFS_PATCH"
+        else
+          echo "Skipping debugfs/tunables patch for $ANDROID_VER-$KERNEL_VER"
+        fi
+
+        # Per-socket ownership of the BBRv3 context.  Keeping struct tcp_sock and
+        # struct rate_sample byte-identical for KMI means the ctx is a heap pointer in
+        # icsk_ca_priv slot 0, and sk_clone_lock() byte-copies that slot - so a child
+        # can inherit the parent's ctx and .release then frees it twice.  Applied last:
+        # it routes tcp_notify_skb_loss_event()'s open-coded slot read through the
+        # guarded accessor and makes 0002's SLAB_TYPESAFE_BY_RCU recycling safe to
+        # observe, so it has to sit on top of both.
+        if [ "$BBR3_612" = true ]; then
+          CTX_PATCH="$BBR3_DIR/0003-net-tcp-bbr3-own-the-private-ctx-per-socket-6.12.patch"
+        else
+          CTX_PATCH="$BBR3_DIR/0003-net-tcp-bbr3-own-the-private-ctx-per-socket-5.10-6.6.patch"
+        fi
+
+        if [ ! -f "$CTX_PATCH" ]; then
+          echo "::error::BBRv3 per-socket ctx ownership patch missing for $ANDROID_VER-$KERNEL_VER"
+          echo "Expected: $CTX_PATCH"
+          exit 1
+        fi
+
+        echo "Applying per-socket ctx ownership patch: $(basename "$CTX_PATCH")"
+        patch -p1 < "$CTX_PATCH"
         
-        echo "✅ BBRv3 patches applied"
+        if ! grep -qF 'int proc_dou8vec_minmax(' ./include/linux/sysctl.h; then
+          echo "proc_dou8vec_minmax() missing from this tree - applying sysctl backports"
+          for p in sysctl_add_proc_dou8vec_minmax_pre_5_13.patch \
+                   sysctl_fix_data-races_in_proc_dou8vec_minmax_pre_5_13.patch; do
+            if [ ! -f "$BBR3_DIR/$p" ]; then
+              echo "::error::BBRv3 needs $p but it is missing from $BBR3_DIR"
+              echo "Without it, $ANDROID_VER-$KERNEL_VER cannot compile BBRv3."
+              exit 1
+            fi
+            echo "Applying $p"
+            patch -p1 < "$BBR3_DIR/$p"
+          done
+        else
+          echo "proc_dou8vec_minmax() already present - skipping sysctl backports"
+        fi
+
+        echo "✅ BBRv3 patches applied from Bouteillepleine/kernel_patches"
         echo "::endgroup::"
 
     - name: Enable Important Net Schedulers (qdisc)
@@ -1649,9 +1985,7 @@ runs:
         cat >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig" <<EOF
         CONFIG_NET_SCH_FQ=y
         CONFIG_NET_SCH_FQ_CODEL=y
-        CONFIG_NET_SCH_CAKE=y
-        CONFIG_NET_SCH_PIE=y
-        CONFIG_NET_SCH_FQ_PIE=y
+        CONFIG_NET_SCH_CAKE=y        
         EOF
 
     - name: Add TTL Target Support
@@ -1675,11 +2009,9 @@ runs:
         cd "$COMMON_KERNEL_FOLDER"
         KERNEL_VERSION="${{ env.KERNEL_VER }}"
         
-        if [[ "$KERNEL_VERSION" == "6.12" ]] || [[ "$OP_BRANCH" == wild/mt* ]]; then
-          echo "::debug::Skipping CONFIG_BPF_STREAM_PARSER for $KERNEL_VERSION / $OP_BRANCH"
-        else
-          echo "CONFIG_BPF_STREAM_PARSER=y" >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
-        fi
+        # ipset does not need it and stock leaves it off; enabling it selects
+        # NET_SOCK_MSG, which moves 42 exported CRCs off the stock values.
+        echo "CONFIG_BPF_STREAM_PARSER=n" >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
         
         cat >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig" <<EOF
         CONFIG_IP_SET=y
@@ -1705,6 +2037,8 @@ runs:
         CONFIG_IP6_NF_NAT=y
         CONFIG_IP6_NF_TARGET_MASQUERADE=y
         EOF
+        
+        patch -p1 -F 3 < "$KERNEL_PATCHES_FOLDER/common/IPv6_NAT_FIX.patch"
 
     - name: Add Droidspaces support
       shell: bash
@@ -1715,14 +2049,21 @@ runs:
         cd "$COMMON_KERNEL_FOLDER"
         
         echo "Applying patch to enable SYSVIPC without breaking ABI"
-        case "$OP_BRANCH" in
-          wild/sm8850|wild/sm8845)
-            patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/droidspaces/fix_sysvipc_kabi_a16-6.12.patch"
+        # 6.18 has the same 24-byte hole after rt_priority, so the 6.12 patch fits
+        case "$KERNEL_VER" in 6.12|6.18) ds_branch=a16-6.12 ;; *) ds_branch="$OP_BRANCH" ;; esac
+        case "$ds_branch" in
+          a16-6.12)
+            # hidden from bindgen so the Rust exports keep stock CRCs
+            if [ "$KERNEL_VER" = 6.18 ]; then
+              patch -p1 --forward < "$BOUTEILLE_KERNEL_PATCHES_FOLDER/common/droidspaces/fix_sysvipc_kabi_a17-6.18.patch"
+            else
+              patch -p1 --forward < "$BOUTEILLE_KERNEL_PATCHES_FOLDER/common/droidspaces/fix_sysvipc_kabi_a16-6.12.patch"
+            fi
             ;;
-          wild/sm8550|wild/sm7550)
+          nms/sm8550|nms/sm7550)
             patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/droidspaces/fix_sysvipc_kabi_1_2_3.patch"
             ;;
-          wild/sm8450|wild/sm8475|wild/mt6895|wild/mt6983|wild/mt6789)
+          nms/sm8450|nms/sm8475|nms/mt6895|nms/mt6983|nms/mt6789)
             if [ "$ANDROID_VER" = "android12" ] && [ "$KERNEL_VER" = "5.10" ]; then
               patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/droidspaces/fix_sysvipc_kabi_bypass_a16-6.12_below.patch"
               patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/droidspaces/fix_abi_padding_for_posix_mqueue.patch"
@@ -1736,19 +2077,20 @@ runs:
         esac
         
         echo "Patch to fix kernel panic caused by oplus_bsp_midas"
-        patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/droidspaces/0001-Return-ghost-task-if-task-is-null-and-is-requested-b.patch"
+        if [ "$KERNEL_VER" = 6.18 ]; then
+          patch -p1 --forward < "$BOUTEILLE_KERNEL_PATCHES_FOLDER/common/droidspaces/0001-Return-ghost-task-if-task-is-null-and-is-requested-b-6.18.patch"
+        else
+          patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/droidspaces/0001-Return-ghost-task-if-task-is-null-and-is-requested-b.patch"
+        fi
         
         cat >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig" <<EOF
         CONFIG_SYSVIPC=y
         CONFIG_DEVTMPFS=y
         CONFIG_PID_NS=y
         CONFIG_POSIX_MQUEUE=y
-        CONFIG_IP_NF_TARGET_REJECT=y
-        CONFIG_IP6_NF_TARGET_REJECT=y
+        CONFIG_NETFILTER_XT_TARGET_REJECT=y
         CONFIG_NETFILTER_XT_TARGET_LOG=y
         CONFIG_NETFILTER_XT_MATCH_RECENT=y
-        CONFIG_USER_NS=y
-        CONFIG_MACVLAN=y
         EOF
         
         if [ "${{ env.OP_RUST_BUILD }}" = "true" ]; then
@@ -1768,13 +2110,17 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        echo "Add Build based configs"
-        cat >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig" <<EOF
+        cat >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig" <<'EOF'
         CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y
         CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE_O3=n
         CONFIG_OPTIMIZE_INLINING=y
         CONFIG_FRAME_WARN=0
-        CONFIG_TRACEPOINTS=y
+        CONFIG_TRACEPOINTS=y        
+        CONFIG_LOCK_DEBUGGING=n
+        CONFIG_DEBUG_MUTEXES=n
+        CONFIG_DEBUG_SPINLOCK=n
+        CONFIG_DEBUG_ATOMIC_SLEEP=n
+        CONFIG_GDB_SCRIPTS=n
         EOF
 
     - name: Add RUST build configs
@@ -1799,9 +2145,175 @@ runs:
         echo "ksu_version=${KSUVER:-unknown}" >> "$GITHUB_OUTPUT"
         echo "ksu_type=${{ inputs.ksu_type }}" >> "$GITHUB_OUTPUT"
         echo "build_timestamp=${EFFECTIVE_BUILD_TIMESTAMP:-unknown}" >> "$GITHUB_OUTPUT"
-        if [ "${{ env.OP_SUSFS }}" = true ]; then
-          echo "susfs_version=${SUSVER:-unknown}" >> "$GITHUB_OUTPUT"
+
+    - name: 🫥 Report a stock config at /proc/config.gz
+      shell: bash
+      run: |
+        set -uo pipefail
+        echo "::group::Spoof /proc/config.gz"
+
+        # The snapshot step above resolved the gate while the tree was pristine.
+        if [ "${STOCK_CONFIG_WANT:-false}" != "true" ]; then
+          echo "config.gz spoof off for $OP_MODEL — /proc/config.gz keeps the real build config"
+          echo "STOCK_CONFIG_SPOOF=off" >> "$GITHUB_ENV"
+          echo "::endgroup::"; exit 0
         fi
+
+        # Best-effort throughout: a kernel that reports its real config still boots,
+        # one that fails to build does not.
+        skip() {
+          echo "::warning title=config.gz spoof skipped::$1"
+          echo "STOCK_CONFIG_SPOOF=skipped" >> "$GITHUB_ENV"
+          echo "::endgroup::"
+          exit 0
+        }
+
+        STOCK_DIR="$GITHUB_WORKSPACE/configs/stock_config"
+        STOCK="$(mktemp)"
+        SRC=""
+
+        if [ -f "$STOCK_DIR/${OP_MODEL}.config" ]; then
+          cp "$STOCK_DIR/${OP_MODEL}.config" "$STOCK" || skip "could not read $STOCK_DIR/${OP_MODEL}.config"
+          SRC="configs/stock_config/${OP_MODEL}.config"
+        elif [ -f "$STOCK_DIR/${ANDROID_VER}-${KERNEL_VER}.config" ]; then
+          cp "$STOCK_DIR/${ANDROID_VER}-${KERNEL_VER}.config" "$STOCK" || skip "could not read the ${ANDROID_VER}-${KERNEL_VER} family config"
+          SRC="configs/stock_config/${ANDROID_VER}-${KERNEL_VER}.config"
+        elif [ -n "${STOCK_SNAPSHOT:-}" ] && [ -s "${STOCK_SNAPSHOT}" ]; then
+          cp "$STOCK_SNAPSHOT" "$STOCK" || skip "could not read the stock defconfig snapshot"
+          SRC="stock defconfig resolved from this model's own tree"
+        else
+          # No capture committed for this model: fall back to the official AOSP GKI
+          # prebuilt kernel for this kernel version and read the config out of it.
+          # Right for a GKI target (the stock OP15 kernels ARE Google-built pure GKI),
+          # wrong for a vendor tree, which is why this whole step is opt-in per device.
+          MAJ="${ANDROID_VER#android}"
+          BASE="https://android.googlesource.com/kernel/prebuilts/${KERNEL_VER}/arm64"
+          IMG="$(mktemp)"
+          for REF in "refs/heads/main" "refs/heads/android${MAJ}-release"; do
+            echo "Fetching GKI prebuilt kernel-${KERNEL_VER}-gz @ ${REF}"
+            if curl -fsSL --retry 3 --retry-delay 5 --max-time 600 \
+                 "${BASE}/+/${REF}/kernel-${KERNEL_VER}-gz?format=TEXT" | base64 -d > "$IMG" \
+               && [ -s "$IMG" ]; then
+              break
+            fi
+            : > "$IMG"
+          done
+          [ -s "$IMG" ] || skip "no committed stock config for $OP_MODEL and no GKI prebuilt for ${KERNEL_VER}"
+          sh "$COMMON_KERNEL_FOLDER/scripts/extract-ikconfig" "$IMG" > "$STOCK" \
+            || skip "extract-ikconfig failed on kernel-${KERNEL_VER}-gz"
+          SRC="AOSP GKI prebuilt kernel-${KERNEL_VER}-gz"
+        fi
+
+        [ -s "$STOCK" ] && head -n 5 "$STOCK" | grep -q "Kernel Configuration" \
+          || skip "stock config is empty or carries no kernel-config header ($SRC)"
+
+        markers="$(grep -cE 'CONFIG_KSU|CONFIG_NOMOUNT|SUSFS|SCHED_BORE' "$STOCK" || true)"
+        if [ "${markers:-0}" != "0" ]; then
+          echo "::warning title=config.gz spoof::stock config carries ${markers} root marker(s) — check $SRC"
+        fi
+
+        # A config.gz headed 6.12.23 under a 6.12.58 banner is a tell of its own, so
+        # align the header with the kernel actually being built.
+        if [ -n "${TKERNEL_VER:-}" ] && ! grep -q "^# Linux/arm64 ${TKERNEL_VER} Kernel Configuration$" "$STOCK"; then
+          echo "   header was not ${TKERNEL_VER}; rewriting it to match the kernel being built"
+          sed -i "s|^# Linux/arm64 [^ ]* Kernel Configuration$|# Linux/arm64 ${TKERNEL_VER} Kernel Configuration|" "$STOCK"
+        fi
+
+        # /proc/version carries the REAL compiler (LINUX_COMPILER is generated from
+        # CONFIG_CC_VERSION_TEXT at build time) and is not spoofed, so a stock config
+        # naming a different clang contradicts the banner with nothing but a local
+        # read. Align that one key; LOCALVERSION stays stock, which is consistent
+        # because uname -r is already spoofed to the stock string.
+        # CC_VERSION_TEXT alone is not enough: CLANG_VERSION, LLD_VERSION and
+        # AS_VERSION encode the same toolchain as major*10000+minor*100+patch, so a
+        # capture realigned on one key reads 'clang version 20.0.0' beside
+        # CONFIG_CLANG_VERSION=190001 and contradicts itself without any outside
+        # reference. Align the whole family, and only keys the config already has.
+        if grep -q '^CONFIG_CC_VERSION_TEXT=' "$STOCK"; then
+          cc_text="$(clang --version 2>/dev/null | head -n 1 || true)"
+          lld_text="$(ld.lld --version 2>/dev/null | head -n 1 || true)"
+          rustc_text="$(rustc --version 2>/dev/null | head -n 1 || true)"
+          if [ -n "$cc_text" ]; then
+            CC_TEXT="$cc_text" LLD_TEXT="$lld_text" RUSTC_TEXT="$rustc_text" \
+            python3 - "$STOCK" <<'PY' || echo "::warning title=config.gz spoof::could not align the toolchain keys"
+        import os, re, sys
+
+        path = sys.argv[1]
+        cc = os.environ["CC_TEXT"]
+        lld = os.environ.get("LLD_TEXT", "")
+        rustc = os.environ.get("RUSTC_TEXT", "")
+
+        def code(text):
+            m = re.search(r"(\d+)\.(\d+)\.(\d+)", text or "")
+            if not m:
+                return None
+            major, minor, patch = (int(x) for x in m.groups())
+            return major * 10000 + minor * 100 + patch
+
+        subs = {"CONFIG_CC_VERSION_TEXT": '"%s"' % cc}
+        cc_code = code(cc)
+        if cc_code is not None:
+            subs["CONFIG_CLANG_VERSION"] = str(cc_code)
+            subs["CONFIG_AS_VERSION"] = str(cc_code)
+        lld_code = code(lld)
+        if lld_code is not None:
+            subs["CONFIG_LLD_VERSION"] = str(lld_code)
+        if rustc:
+            subs["CONFIG_RUSTC_VERSION_TEXT"] = '"%s"' % rustc
+            m = re.search(r"(\d+)\.(\d+)\.(\d+)", rustc)
+            if m:
+                major, minor, patch = (int(x) for x in m.groups())
+                subs["CONFIG_RUSTC_VERSION"] = str(major * 100000 + minor * 100 + patch)
+
+        out, hit = [], []
+        for line in open(path):
+            key = line.split("=", 1)[0]
+            if key in subs:
+                line = "%s=%s\n" % (key, subs[key])
+                hit.append(key)
+            out.append(line)
+        open(path, "w").writelines(out)
+        print("   toolchain aligned: %s" % ", ".join(sorted(hit)))
+        PY
+          else
+            echo "::warning title=config.gz spoof::clang not resolvable here; the toolchain keys stay at their stock values"
+          fi
+        fi
+
+        install -m 0644 "$STOCK" "$COMMON_KERNEL_FOLDER/arch/arm64/configs/stock_defconfig" \
+          || skip "could not install arch/arm64/configs/stock_defconfig"
+
+        MK="$COMMON_KERNEL_FOLDER/kernel/Makefile"
+        [ -f "$MK" ] || skip "$MK not found"
+
+        # Repoint the IKCONFIG blob at the stock config. The real .config still drives
+        # the compile, so every feature stays built in and working — only what
+        # /proc/config.gz hands out changes. 5.19+ trees build config_data then gzip it;
+        # older ones gzip $(KCONFIG_CONFIG) straight into config_data.gz.
+        NEW='$(srctree)/arch/arm64/configs/stock_defconfig'
+        patched=""
+        for tgt in 'config_data' 'config_data.gz'; do
+          if grep -qF "\$(obj)/${tgt}: \$(KCONFIG_CONFIG) FORCE" "$MK"; then
+            sed -i "s|\$(obj)/${tgt}: \$(KCONFIG_CONFIG) FORCE|\$(obj)/${tgt}: ${NEW} FORCE|" "$MK"
+            grep -qF "\$(obj)/${tgt}: ${NEW} FORCE" "$MK" || skip "the ${tgt} rule did not take"
+            patched="$tgt"
+            break
+          fi
+        done
+        [ -n "$patched" ] || skip "no config_data rule to repoint in kernel/Makefile"
+
+        # kernel/configs.c pulls the blob in with .incbin, which ccache cannot see: a
+        # cached configs.o from an earlier build would serve the REAL config.gz. A
+        # per-build -D forces that one object to miss the cache.
+        if ! grep -q '__STOCK_CONFIG_STAMP__' "$MK"; then
+          printf '\nCFLAGS_configs.o += -D__STOCK_CONFIG_STAMP__=%s\n' "$(date -u +%s)" >> "$MK"
+        fi
+
+        echo "STOCK_CONFIG_SPOOF=$SRC" >> "$GITHUB_ENV"
+        echo "✅ /proc/config.gz will report the stock config"
+        echo "   source: $SRC ($(wc -l < "$STOCK") lines)"
+        echo "   rule:   $(grep -nF "\$(obj)/${patched}: ${NEW} FORCE" "$MK")"
+        echo "::endgroup::"
 
     - name: Customize Kernel Branding
       shell: bash
@@ -1812,6 +2324,34 @@ runs:
         mkdir -p out
         CUSTOM_LOCALVERSION="-${ANDROID_VER}-${OP_UNAME}"
         echo "CUSTOM_LOCALVERSION=$CUSTOM_LOCALVERSION" >> "$GITHUB_ENV"
+        # uname -r and /proc/version report the firmware's stock release; vermagic keeps the real one.
+        if [[ -n "${OP_STOCK_RELEASE:-}" ]]; then
+          [[ "$OP_STOCK_RELEASE" =~ ^[A-Za-z0-9._+-]{1,64}$ ]] || { echo "::error::bad stock_release '$OP_STOCK_RELEASE'"; exit 1; }
+          f=init/version-timestamp.c; [[ -f "$f" ]] || f=init/version.c
+          sed -i -e "s|^\(\s*\.release\s*=\s*\)UTS_RELEASE,|\1\"$OP_STOCK_RELEASE\",|" \
+                 -e "s|\"Linux version \" UTS_RELEASE \" (\"|\"Linux version $OP_STOCK_RELEASE (\"|" "$f"
+          [[ $(grep -cF "$OP_STOCK_RELEASE" "$f") -eq 2 ]] || { echo "::error::$f layout changed; stock_release not applied"; exit 1; }
+          echo "Reported release: $OP_STOCK_RELEASE"
+        fi
+        # stock compiler text in /proc/version when building with a non-stock clang
+        kc="${OP_KCOMPILER:-}"
+        if [[ -z "$kc" && -n "${OP_ZYC_COMPILER:-}" ]]; then
+          # no kcompiler: take what the config's stock clang would print (mkcompile_h format)
+          stock="$CONFIG_FOLDER/${OP_C_COMPILER:-}"
+          [[ -n "${OP_C_COMPILER:-}" && -x "$stock/clang" && -x "$stock/ld.lld" ]] \
+            || { echo "::error::zyc_compiler without kcompiler needs c_compiler's clang and ld.lld"; exit 1; }
+          cc_text="$("$stock/clang" --version | head -n 1)"
+          ld_text="$(LC_ALL=C "$stock/ld.lld" -v | head -n 1 | sed -e 's/(compatible with [^)]*)//' -e 's/[[:space:]]*$//')"
+          [[ -n "$cc_text" && -n "$ld_text" ]] || { echo "::error::could not read the stock clang version"; exit 1; }
+          kc="$cc_text, $ld_text"
+        fi
+        if [[ -n "$kc" ]]; then
+          sed -i -e 's/"${CC_VERSION}, ${LD_VERSION}"/"${KBUILD_BUILD_COMPILER:-${CC_VERSION}, ${LD_VERSION}}"/' \
+                 -e 's/"$CC_VERSION, $LD_VERSION"/"${KBUILD_BUILD_COMPILER:-$CC_VERSION, $LD_VERSION}"/' scripts/mkcompile_h
+          grep -qF 'KBUILD_BUILD_COMPILER' scripts/mkcompile_h || { echo "::error::scripts/mkcompile_h layout changed"; exit 1; }
+          echo "KBUILD_BUILD_COMPILER=$kc" >> "$GITHUB_ENV"
+          echo "LINUX_COMPILER: $kc"
+        fi
 
     - name: Disable GPUEB
       shell: bash
@@ -1821,27 +2361,6 @@ runs:
         echo "Disabling GPUEB for MTK kernel 5.10"
         sed -i '/obj-y.*gpueb/d' "$COMMON_KERNEL_FOLDER/drivers/gpu/mediatek/Makefile"
 
-    - name: Apply Fake config.gz patch
-      shell: bash
-      run: |
-        set -euo pipefail
-        echo "Apply Fake config.gz patch"
-        cd "$COMMON_KERNEL_FOLDER"
-        patch -p1 < "$KERNEL_PATCHES_FOLDER/common/fake_config.patch"
-        
-        OPTIONS=()
-        
-        if [ "$OP_BBR" = "true" ] || [ "$OP_BBR3" = "true" ]; then
-          OPTIONS+=("CONFIG_TCP_CONG_ADVANCED")
-        fi
-        
-        if [ "$OP_IP_SET" = "true" ]; then
-          OPTIONS+=("CONFIG_IP6_NF_NAT")
-        fi
-        
-        CONFIG_STRING="${OPTIONS[*]}"
-        echo "CONFIG_FAKE_DISABLE=${CONFIG_STRING}" >> $GITHUB_ENV
-    
     - name: Disable Vendor / Kernel Modules
       shell: bash
       run: |
@@ -1849,8 +2368,7 @@ runs:
         echo "Disabling Vendor / Kernel Modules"
         cd "$COMMON_KERNEL_FOLDER"
 
-        # Define modules that MUST NEVER be blacklisted
-        RISKY_MODULES=("coresight" "rust_binder" "msm_kgsl" "camera" "oplusboot" "rmnet_wlan" "rmnet_core" "msm_drm" "cnss2" "oplus_chg_v2" "reboot_mode" "rfkill" "bootloader_log")
+        RISKY_MODULES=("coresight" "rust_binder" "msm_kgsl" "camera")
         
         declare -a modules=()
         IFS=',' read -ra ADDR <<< "$OP_BLACKLIST_MODULES"
@@ -1858,21 +2376,10 @@ runs:
           [[ -n "$mod" ]] && modules+=("$mod")
         done
         
-        if [ "$OP_BBR" = "true" ] || [ "$OP_BBR3" = "true" ]; then
-          if [[ ! " ${modules[*]} " =~ " oplus_network_tuning " ]]; then
-            modules+=("oplus_network_tuning")
-          fi
-          if [[ ! " ${modules[*]} " =~ " oplus_networks_tuning " ]]; then
-            modules+=("oplus_networks_tuning")
-          fi
-        fi
-        
-        # Safety Validation Loop (Filter out risky modules)
         declare -a validated_modules=()
         for mod in "${modules[@]}"; do
           is_risky=false
           
-          # Check if current module matches any risky module
           for risky in "${RISKY_MODULES[@]}"; do
             if [ "$mod" = "$risky" ]; then
               is_risky=true
@@ -1881,31 +2388,422 @@ runs:
             fi
           done
           
-          # Only keep the module if it's safe
           if [ "$is_risky" = false ]; then
             validated_modules+=("$mod")
           fi
         done
         
-        if [ ${#validated_modules[@]} -gt 0 ]; then
+        if [ ${#validated_modules[@]} -eq 0 ]; then
+          echo "No modules to blacklist - skipping vendor-module debloat (no defconfig change, no patch)."
+        else
           RAW_JOINED=$(IFS=,; echo "${validated_modules[*]}")
           RESULT_LIST="\"${RAW_JOINED}\""
-        else
-          RESULT_LIST='""'
+
+          echo "Disabling following kernel modules: ${RESULT_LIST}"
+          echo "CONFIG_DEBLOAT_VENDOR_MODULES=${RESULT_LIST}" >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+
+          KERNEL_VERSION="${{ env.KERNEL_VER }}"
+          MIN_VERSION="5.16"
+          if [ "$(printf '%s\n' "$KERNEL_VERSION" "$MIN_VERSION" | sort -V | head -n1)" = "$KERNEL_VERSION" ]; then
+            DEBLOAT_PATCH="$BOUTEILLE_KERNEL_PATCHES_FOLDER/experimental/0001-Support-conditional-vendor-modules-blacklisting-5.15-and-below.patch"
+          else
+            DEBLOAT_PATCH="$BOUTEILLE_KERNEL_PATCHES_FOLDER/experimental/0001-Support-conditional-vendor-modules-blacklisting-6.1-and-above.patch"
+          fi
+          if [ ! -f "$DEBLOAT_PATCH" ]; then
+            echo "::error::Vendor-module debloat patch not found: $DEBLOAT_PATCH"
+            exit 1
+          fi
+          patch -p1 < "$DEBLOAT_PATCH"
         fi
 
-        echo "Disabling following kernel modules: ${RESULT_LIST}"
-        
-        echo "CONFIG_DEBLOAT_VENDOR_MODULES=${RESULT_LIST}" >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
-
-        KERNEL_VERSION="${{ env.KERNEL_VER }}"
-        MIN_VERSION="5.16"
-        if [ "$(printf '%s\n' "$KERNEL_VERSION" "$MIN_VERSION" | sort -V | head -n1)" = "$KERNEL_VERSION" ]; then
-          patch -p1 < "$KERNEL_PATCHES_FOLDER/common/vendor_modules/0001-Support-conditional-vendor-modules-blacklisting-5.15-and-below.patch"
+    - name: Apply CVE-2026-43499 rtmutex fix
+      if: ${{ env.KERNEL_VER == '6.12' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        CVE="$BOUTEILLE_KERNEL_PATCHES_FOLDER/common/cve"
+        cd "$COMMON_KERNEL_FOLDER"
+        RT=kernel/locking/rtmutex.c
+        if ! grep -q 'waiter_task' "$RT"; then
+          P="$CVE/cve-2026-43499-rtmutex-full.patch"
+        elif ! grep -q 'never enqueued' "$RT"; then
+          P="$CVE/cve-2026-43499-rtmutex-followup.patch"
         else
-          patch -p1 < "$KERNEL_PATCHES_FOLDER/common/vendor_modules/0001-Support-conditional-vendor-modules-blacklisting-6.1-and-above.patch"
+          echo "rtmutex already carries the full CVE-2026-43499 fix"
+          printf 'CVE-2026-43499\talready present\trtmutex: Use waiter::task instead of current in remove_waiter()\n' >> "$RUNNER_TEMP/cve_results.txt"
+          exit 0
         fi
-        
+        echo "Applying $(basename "$P")"
+        patch -p1 --no-backup-if-mismatch < "$P"
+        grep -q 'never enqueued' "$RT" && grep -q 'unlikely(ret < 0)' kernel/locking/rtmutex_api.c
+        printf 'CVE-2026-43499\tapplied %s\trtmutex: Use waiter::task instead of current in remove_waiter()\n' "$(basename "$P")" >> "$RUNNER_TEMP/cve_results.txt"
+
+    - name: Summarize CVE backports
+      id: cve_summary
+      shell: bash
+      run: |
+        F="$RUNNER_TEMP/cve_results.txt"
+        if [ ! -s "$F" ]; then
+          s="none for ${KERNEL_VER}"
+        else
+          a=$(awk -F'\t' '$2 ~ /^applied/' "$F" | wc -l)
+          p=$(awk -F'\t' '$2 ~ /^already present/' "$F" | wc -l)
+          n=$(awk -F'\t' '$2 ~ /^not applicable/' "$F" | wc -l)
+          s="${a} applied · ${p} already present · ${n} n/a"
+        fi
+        echo "summary=$s" >> "$GITHUB_OUTPUT"
+        echo "CVE_SUMMARY=$s" >> "$GITHUB_ENV"
+        echo "CVE backports: $s"
+
+    - name: Embed module_overlay payloads
+      shell: bash
+      run: |
+        set -euo pipefail
+        MODDIR="$BOUTEILLE_KERNEL_PATCHES_FOLDER/oneplus/module_overlay"
+        PATCHFILE="$MODDIR/0001-module-Add-module-intercept-and-overlay-mechanism-${ANDROID_VER}-${KERNEL_VER}.patch"
+        payloads=()
+        KO="$MODDIR/modules/inte_${ANDROID_VER}-${KERNEL_VER}.ko"
+        if [ -f "$KO" ]; then payloads+=("$KO|inte.ko"); else echo "No committed inte.ko for ${ANDROID_VER}-${KERNEL_VER}"; fi
+        if [ ${#payloads[@]} -eq 0 ]; then
+          echo "No module_overlay payloads; skipping."
+          exit 0
+        fi
+        if [ ! -f "$PATCHFILE" ]; then
+          echo "::error::module_overlay payloads present but patch missing: $PATCHFILE"
+          exit 1
+        fi
+        missing=()
+        for t in zstd xxd; do command -v "$t" >/dev/null 2>&1 || missing+=("$t"); done
+        if [ ${#missing[@]} -gt 0 ]; then
+          sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}"
+        fi
+        cd "$COMMON_KERNEL_FOLDER"
+        echo "Applying module_overlay patch: $(basename "$PATCHFILE")"
+        patch -p1 < "$PATCHFILE"
+        # the success path would otherwise name every swapped module in dmesg
+        sed -i 's/pr_info("module_overlay:/pr_debug("module_overlay:/' kernel/module/main.c kernel/module/module_overlay/module_intercept.c
+        mkdir -p kernel/module/module_overlay/modules
+        for p in "${payloads[@]}"; do
+          cp "${p%%|*}" "kernel/module/module_overlay/modules/${p#*|}"
+          echo "✅ embedded $(basename "${p%%|*}") as kernel/module/module_overlay/modules/${p#*|}"
+          if [ "${p#*|}" = inte.ko ]; then echo "INTE_OVERLAY_EMBEDDED=1" >> "$GITHUB_ENV"; fi
+        done
+
+    - name: 🧠 Apply BORE scheduler
+      shell: bash
+      if: ${{ inputs.enable_bore == true || inputs.enable_bore == 'true' }}
+      run: |
+        set -euo pipefail
+        echo "::group::Apply BORE scheduler"
+
+        # All five versions are wired. Static-verified 2026-11-06 against every
+        # distinct OnePlus tree in configs/a16 (28 trees): 0 rejects, 0 dangling
+        # refs to ifdef'd-away symbols, 0 export delta, and sched_entity KABI
+        # slot 1 free everywhere (all four slots plain ANDROID_KABI_RESERVE).
+        # 6.18 (OP16) is one stock GKI tree: its patch carries every hook and
+        # applies at -F0; bore_618_surgery.py only checks KABI slot 8.
+        case "${KERNEL_VER}" in
+          6.18|6.12|6.6|6.1|5.15|5.10) ;;
+          *) echo "   no BORE patch for ${KERNEL_VER}; skipping"
+             echo "BORE_RESULT=no patch for ${KERNEL_VER}" >> "$GITHUB_ENV"
+             echo "::endgroup::"; exit 0 ;;
+        esac
+
+        PATCH="$BOUTEILLE_KERNEL_PATCHES_FOLDER/experimental/bore_${KERNEL_VER}.patch"
+        [ -f "$PATCH" ] || { echo "::error::no BORE patch at $PATCH"; exit 1; }
+
+        cd "$COMMON_KERNEL_FOLDER"
+
+        if grep -q "CONFIG_SCHED_BORE" kernel/sched/sched.h 2>/dev/null; then
+          echo "   BORE already present in this tree, skipping"
+          echo "BORE_RESULT=already in the tree" >> "$GITHUB_ENV"
+          echo "::endgroup::"
+          exit 0
+        fi
+
+        # EEVDF fix-A carries GKI's base_slice as mid-hunk context. OnePlus trees
+        # ship 750000ULL / "0.75 msec", which rejects, and fuzz cannot repair
+        # mid-hunk context. BORE overrides base_slice to nsecs_per_tick anyway, so
+        # normalising to GKI canon only rewrites dead code. Needed on BOTH EEVDF
+        # versions: without it 6.6 rejects fix-A on all three OnePlus trees exactly
+        # as 6.12 does. No-op on the CFS trio (6.1/5.15/5.10), which have no
+        # base_slice at all.
+        sed -i 's/750000ULL/700000ULL/g; s/0\.75 msec/0.70 msec/g' kernel/sched/fair.c
+
+        # -F3, NOT -F0. A pristine-tree scan said all 82 trees apply at -F0 with zero
+        # rejects, but that measurement cannot predict CI: KSU/SUSFS/NoMount edit
+        # fair.c/core.c BEFORE this step, so legitimate context drift needs fuzz.
+        # -F0 rejected 6.12 hunk #9 (fair.c:1353) on trees that build fine with -F3.
+        # Fuzz is kept, and misplacement is caught by the brace-depth assertions
+        # below instead -- the two hunks that actually relocated are no longer in
+        # the patch at all, they are anchored inserts.
+        patch -p1 --ignore-whitespace -F3 < "$PATCH"
+
+        left="$(find . -name '*.rej' | sort)"
+        if [ -n "$left" ]; then
+          echo "::error::BORE left rejects:"
+          echo "$left" | sed 's/^/     /'
+          exit 1
+        fi
+        find . -name '*.orig' -delete
+
+        # set_protect_slice() is part of the BORE port but was moved out of the
+        # patch into a sed: OnePlus vendor trees perturb its surrounding context
+        # per-SoC and the hunk rejects on sm8850/canoe. With RUN_TO_PARITY off
+        # the function falls back to normalized_sysctl_sched_base_slice as the
+        # minimum quantum -- a frozen 700us that BORE never drives -- so the
+        # protection window would stop tracking BORE's base slice. The target
+        # line is unique. Mirrors kernel_patches/.github/workflows/gki-build-bore.yml.
+        if [ "${KERNEL_VER}" = "6.18" ]; then
+          echo "   set_protect_slice() handled by bore_6.18.patch"
+        elif grep -q 'u64 slice = normalized_sysctl_sched_base_slice;' kernel/sched/fair.c; then
+          sed -i -E 's/^([[:space:]]*)u64 slice = normalized_sysctl_sched_base_slice;/\1u64 slice = sysctl_sched_base_slice;/' kernel/sched/fair.c
+          grep -q 'u64 slice = sysctl_sched_base_slice;' kernel/sched/fair.c \
+            || { echo "::error::set_protect_slice transform did not apply"; exit 1; }
+          echo "   set_protect_slice() now tracks sysctl_sched_base_slice"
+        else
+          echo "   set_protect_slice() not present in this tree, skipping"
+        fi
+
+        # BORE-on from boot bootlooped an OP15 once (6.12.23/RSKSU); the KABI slot
+        # was cleared by BTF, so the suspect is BORE's fair.c hooks during the
+        # fair<->SCX handover when oplusHmbirdBpfManager attaches ~24s in. Default
+        # the runtime switch off: BORE still compiles in and every hook is built,
+        # but it stays dormant until `echo 1 > /proc/sys/kernel/sched_bore`. That
+        # both ships a bootable kernel and bisects the hang -- if it still loops
+        # with sched_bore=0, the fault is in the always-run storage/fork/init path,
+        # not the scheduling logic. Only the initialiser changes, so CRCs are
+        # untouched and the canonical patch stays as-is.
+        # The definition lives in kernel/sched/bore.c on the EEVDF pair (6.12/6.6)
+        # but inline in kernel/sched/fair.c on the CFS trio, and the type is u8
+        # except on 5.15/5.10 where it is bool. Find it rather than assume.
+        BORE_SRC=""
+        for cand in "$COMMON_KERNEL_FOLDER/kernel/sched/bore.c" "$COMMON_KERNEL_FOLDER/kernel/sched/fair.c"; do
+          if [ -f "$cand" ] && grep -qE '^(u8|bool)[[:space:]]+__read_mostly[[:space:]]+sched_bore[[:space:]]*=[[:space:]]*1;' "$cand"; then
+            BORE_SRC="$cand"; break
+          fi
+        done
+        [ -n "$BORE_SRC" ] || { echo "::error::sched_bore definition not found after patching"; exit 1; }
+        if [ "${{ inputs.bore_default_on }}" = "true" ]; then
+          echo "   sched_bore defaults to 1 (active from boot)"
+          echo "BORE_RESULT=active at boot" >> "$GITHUB_ENV"
+        else
+          sed -i -E 's/^((u8|bool)[[:space:]]+__read_mostly[[:space:]]+sched_bore[[:space:]]*=[[:space:]]*)1;/\10;/' "$BORE_SRC"
+          grep -qE '^(u8|bool)[[:space:]]+__read_mostly[[:space:]]+sched_bore[[:space:]]*=[[:space:]]*0;' "$BORE_SRC" \
+            || { echo "::error::could not default sched_bore to 0 in $BORE_SRC"; exit 1; }
+          echo "   sched_bore defaults to 0 in ${BORE_SRC##*/} (dormant; enable at /proc/sys/kernel/sched_bore)"
+          echo "BORE_RESULT=dormant, /proc/sys/kernel/sched_bore" >> "$GITHUB_ENV"
+        fi
+
+        # 6.6/6.1/5.15/5.10: the dequeue_task_fair BORE block was removed from the patch.
+        # OnePlus 5.10 trees carry an OPLUS_SCHED_TUNE block between util_est_dequeue()
+        # and for_each_sched_entity() where the patch expects a blank line, so patch -F3
+        # dropped the context and applied the hunk with fuzz 3 INTO the function
+        # declarator -> "fair.c:5937 expected function body". 0 rejects, so the reject
+        # assertion never fired. Anchored on util_est_dequeue(&rq->cfs, p), unique in all
+        # three OnePlus 5.10 trees and in vanilla ACK 5.10.
+        case "${KERNEL_VER}" in 6.6|6.1|5.15|5.10)
+          FAIRC="$COMMON_KERNEL_FOLDER/kernel/sched/fair.c"
+          n=$(grep -c 'util_est_dequeue(&rq->cfs, p);' "$FAIRC")
+          [ "$n" = "1" ] || { echo "::error::dequeue anchor not unique in fair.c ($n matches)"; exit 1; }
+          if awk '/util_est_dequeue\(&rq->cfs, p\);/{getline; if ($0 ~ /^#ifdef CONFIG_SCHED_BORE/) f=1} END{exit !f}' "$FAIRC"; then
+            echo "   dequeue_task_fair BORE block already present"
+          else
+            awk '
+            /util_est_dequeue\(&rq->cfs, p\);/ && !ins {
+              print
+              print "#ifdef CONFIG_SCHED_BORE"
+              print "\tif (task_sleep) {"
+              print "\t\tcfs_rq = cfs_rq_of(se);"
+              print "\t\tif (cfs_rq->curr == se)"
+              print "\t\t\tupdate_curr(cfs_rq);"
+              print "\t\trestart_burst(se);"
+              print "\t}"
+              print "#endif // CONFIG_SCHED_BORE"
+              ins=1; next
+            }
+            {print}' "$FAIRC" > "$FAIRC.new" && mv "$FAIRC.new" "$FAIRC"
+            awk '/util_est_dequeue\(&rq->cfs, p\);/{getline; if ($0 ~ /^#ifdef CONFIG_SCHED_BORE/) f=1} END{exit !f}' "$FAIRC" \
+              || { echo "::error::dequeue_task_fair BORE block did not land"; exit 1; }
+            echo "   dequeue_task_fair BORE block inserted"
+          fi
+          awk -v pat='restart_burst(se);' -v what='dequeue BORE block' '
+            { line=$0; sub(/\/\/.*/,"",line)
+              if (!f && index($0,pat)>0) { f=1
+                if (d<=0) { printf("::error::%s at brace depth %d (file scope), line %d\n",what,d,NR); bad=1 }
+                else printf("   %s verified inside a function, line %d (depth %d)\n",what,NR,d) }
+              o=gsub(/\{/,"{",line); c=gsub(/\}/,"}",line); d+=o-c }
+            END{ if(!f){printf("::error::%s not found\n",what); exit 1} exit bad?1:0 }' "$FAIRC" || exit 1
+          ;;
+        esac
+
+        # 6.12/6.6: sched_bore_init() pulled out of the patch for the same reason.
+        # Anchored on wait_bit_init(), unique in every affected tree and vanilla ACK.
+        case "${KERNEL_VER}" in 6.12|6.6)
+          COREC="$COMMON_KERNEL_FOLDER/kernel/sched/core.c"
+          n=$(grep -c '^[[:space:]]*wait_bit_init();' "$COREC")
+          [ "$n" = "1" ] || { echo "::error::wait_bit_init() anchor not unique in core.c ($n)"; exit 1; }
+          if grep -q 'sched_bore_init();' "$COREC"; then
+            echo "   sched_bore_init() already present"
+          else
+            awk '
+              /^[[:space:]]*wait_bit_init\(\);/ && !ins {
+                print "#ifdef CONFIG_SCHED_BORE"; print "\tsched_bore_init();"
+                print "#endif // CONFIG_SCHED_BORE"; print ""; ins=1 }
+              {print}' "$COREC" > "$COREC.new" && mv "$COREC.new" "$COREC"
+            echo "   sched_bore_init() inserted"
+          fi
+          awk -v pat='sched_bore_init();' -v what='sched_bore_init()' '
+            { line=$0; sub(/\/\/.*/,"",line)
+              if (!f && index($0,pat)>0 && $0 !~ /^[[:space:]]*(extern|void)/) { f=1
+                if (d<=0) { printf("::error::%s at brace depth %d (file scope), line %d\n",what,d,NR); bad=1 }
+                else printf("   %s verified inside sched_init(), line %d (depth %d)\n",what,NR,d) }
+              o=gsub(/\{/,"{",line); c=gsub(/\}/,"}",line); d+=o-c }
+            END{ if(!f){printf("::error::%s not found\n",what); exit 1} exit bad?1:0 }' "$COREC" || exit 1
+          ;;
+        esac
+
+        # BORE 7.0.x on 6.12 ships three transforms outside the patch, because their
+        # context splits across the OnePlus trees: 6 of the 11 carry GKI's
+        # run-to-parity rework and 5 do not, and only 2 have update_curr_task(p,...)
+        # where upstream puts the update_curr hook. One patch cannot match all of
+        # them, so kernel_patches ships scripts/bore_612_surgery.py.
+        # The 7.0.x marker alone decides. A missing script is FATAL, not a skip:
+        # update_curr_bore() is applied only by the surgery, so skipping it builds
+        # a BORE that compiles and never accumulates burst time.
+        SURGERY="$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/bore_612_surgery.py"
+        if [ "${KERNEL_VER}" = "6.12" ] \
+           && grep -q 'sched_burst_protect_slice_cond_key' "$COMMON_KERNEL_FOLDER/kernel/sched/bore.c" 2>/dev/null; then
+          [ -f "$SURGERY" ] || { echo "::error::BORE 7.0.x needs scripts/bore_612_surgery.py from this patches_ref"; exit 1; }
+          cd "$COMMON_KERNEL_FOLDER"
+          python3 -I "$SURGERY" || { echo "::error::BORE 6.12 surgery failed"; exit 1; }
+          VERIFY="$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/verify_bore_612.py"
+          if [ -f "$VERIFY" ]; then
+            python3 -I "$VERIFY" "$COMMON_KERNEL_FOLDER" \
+              || { echo "::error::BORE hook placement verification failed"; exit 1; }
+          fi
+        fi
+
+        # 6.18: both scripts are mandatory. The slot check is what stops a
+        # p_bore() that silently shares a slot ACK has since given a field.
+        if [ "${KERNEL_VER}" = "6.18" ]; then
+          SURGERY="$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/bore_618_surgery.py"
+          VERIFY="$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/verify_bore_618.py"
+          for f in "$SURGERY" "$VERIFY"; do
+            [ -f "$f" ] || { echo "::error::BORE 6.18 needs scripts/${f##*/} from this patches_ref"; exit 1; }
+          done
+          cd "$COMMON_KERNEL_FOLDER"
+          python3 -I "$SURGERY" || { echo "::error::BORE 6.18 surgery failed"; exit 1; }
+          python3 -I "$VERIFY" "$COMMON_KERNEL_FOLDER" \
+            || { echo "::error::BORE hook placement verification failed"; exit 1; }
+        fi
+
+        DEFCONFIG="$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+        if ! grep -q "^CONFIG_SCHED_BORE=" "$DEFCONFIG"; then
+          echo "CONFIG_SCHED_BORE=y" >> "$DEFCONFIG"
+        fi
+        echo "   BORE applied, CONFIG_SCHED_BORE=y"
+        echo "::endgroup::"
+
+    - name: 🔧 Add ADIOS I/O Scheduler
+      shell: bash
+      if: ${{ inputs.enable_adios == true || inputs.enable_adios == 'true' }}
+      run: |
+        set -euo pipefail
+        echo "::group::Add ADIOS I/O Scheduler"
+
+        cd "$COMMON_KERNEL_FOLDER"
+
+        if [ -z "${ADIOS_PATCHES_FOLDER:-}" ]; then
+          echo "::error::ADIOS_PATCHES_FOLDER is not set"
+          exit 1
+        fi
+
+        if [ ! -d "$ADIOS_PATCHES_FOLDER" ]; then
+          echo "::error::ADIOS patches folder not found: $ADIOS_PATCHES_FOLDER"
+          exit 1
+        fi
+
+        PATCH_FILE=""
+
+        case "${KERNEL_VER}" in
+          "6.18")
+            PATCH_FILE="$ADIOS_PATCHES_FOLDER/adios_ioscheduler_6.18.patch"
+            ;;
+          "6.12")
+            PATCH_FILE="$ADIOS_PATCHES_FOLDER/adios_ioscheduler_6.12.patch"
+            ;;
+          "6.6")
+            PATCH_FILE="$ADIOS_PATCHES_FOLDER/adios_ioscheduler_6.6.patch"
+            ;;
+          "5.15")
+            PATCH_FILE="$ADIOS_PATCHES_FOLDER/adios_ioscheduler_5.15.patch"
+            ;;
+          "5.10")
+            PATCH_FILE="$ADIOS_PATCHES_FOLDER/adios_ioscheduler_5.10.patch"
+            ;;
+          "6.1")
+            if [ "${TKERNEL_VER:-}" = "6.1.115" ] \
+              && { [[ "${OP_BRANCH:-}" == *mt* ]] || [[ "${OP_SOC:-}" == *dimensity* ]] \
+                || [[ "${OP_SOC:-}" == *mediatek* ]] || [[ "${OP_SOC:-}" == *mt* ]]; }; then
+              PATCH_FILE="$ADIOS_PATCHES_FOLDER/adios_ioscheduler_6.1_mt6989.patch"
+            elif [ "${TKERNEL_VER:-}" = "6.1.57" ] || [ "${TKERNEL_VER:-}" = "6.1.75" ]; then
+              echo "::warning::ADIOS has no patch for ${TKERNEL_VER}; building without it"
+              echo "ADIOS_RESULT=no patch for ${TKERNEL_VER}" >> "$GITHUB_ENV"
+              echo "::endgroup::"
+              exit 0
+            else
+              PATCH_FILE="$ADIOS_PATCHES_FOLDER/adios_ioscheduler_6.1.patch"
+            fi
+            ;;
+          *)
+            echo "::warning::ADIOS not configured for kernel ${KERNEL_VER} (supported: 5.10, 5.15, 6.1, 6.6, 6.12, 6.18)"
+            echo "ADIOS_RESULT=no patch for ${KERNEL_VER}" >> "$GITHUB_ENV"
+            echo "::endgroup::"
+            exit 0
+            ;;
+        esac
+
+        if [ ! -f "$PATCH_FILE" ]; then
+          echo "::error::ADIOS patch not found: $PATCH_FILE"
+          find "$ADIOS_PATCHES_FOLDER" -maxdepth 3 -type f -iname "*adios*" -print || true
+          exit 1
+        fi
+
+        if [ -f "block/adios.c" ]; then
+          echo "ADIOS source already exists. Skipping."
+        else
+          cp "$PATCH_FILE" ./adios.patch
+
+          if patch -p1 --ignore-whitespace -F 3 < adios.patch 2>&1 | tee /tmp/adios_patch.log; then
+            echo "ADIOS patch applied successfully"
+          else
+            echo "::warning::ADIOS patch reported an issue"
+            if grep -q "malformed patch" /tmp/adios_patch.log; then
+              patch -p1 --force --ignore-whitespace < adios.patch || true
+            fi
+            if find . -name "*.rej" -print -quit | grep -q .; then
+              echo "::error::ADIOS patch failed. Reject files:"
+              find . -name "*.rej" -exec echo "=== {} ===" \; -exec cat {} \;
+              exit 1
+            fi
+          fi
+
+          rm -f adios.patch
+        fi
+
+        DEFCONFIG="$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+
+        if ! grep -q "^CONFIG_MQ_IOSCHED_ADIOS=" "$DEFCONFIG"; then
+          {
+            echo "CONFIG_MQ_IOSCHED_ADIOS=y"
+            echo "CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y"
+          } >> "$DEFCONFIG"
+        fi
+
+        echo "✅ ADIOS I/O scheduler setup completed"
+        echo "::endgroup::"
+
     - name: Build Kernel
       id: build_kernel_step
       shell: bash
@@ -1930,30 +2828,6 @@ runs:
         MPMAP="-fmacro-prefix-map=${WORKSPACE}=."
         FPMAP="-ffile-prefix-map=${WORKSPACE}=."
         
-        # 
-        # add_kcflag() - append kcflags without failing build in case flag is not supported
-        # @args - flags to be appended
-        # 
-        # usage : 
-        #       add_kcflag flag1 flag2 ...
-        #
-        function add_kcflag() {                                    
-          if printf 'int g(int a){return a+1;} int f(int a){return g(a)*2;}\n' \
-            | clang --target=aarch64-linux-gnu -O2 "$@" -x c - -c -o /dev/null 2>/dev/null; then
-            KCFLAGS="${KCFLAGS:+$KCFLAGS }$*"
-          else
-            echo "::warning::clang rejected flag(s), skipping: $*"
-          fi
-        }
-
-        MLGO_APPLIED=false
-        if [[ "${{ inputs.mlgo }}" = "true" ]]; then
-          add_kcflag -mllvm -regalloc-enable-advisor=release
-          [[ "${KCFLAGS:-}" == *"-regalloc-enable-advisor=release"* ]] && MLGO_APPLIED=true
-        fi
-        echo "MLGO applied: $MLGO_APPLIED"
-        echo "mlgo_applied=$MLGO_APPLIED" >> "$GITHUB_OUTPUT"
-
         export KCFLAGS="${KCFLAGS:-} $MAP $MPMAP $FPMAP -no-canonical-prefixes -fdiagnostics-color=never -Qunused-arguments -Wno-unused-command-line-argument -D__ANDROID_COMMON_KERNEL__"
         export KCPPFLAGS="${KCPPFLAGS:-} $MAP $MPMAP $FPMAP"
         
@@ -1961,15 +2835,23 @@ runs:
         export ARCH=arm64 SUBARCH=arm64
         export CROSS_COMPILE=aarch64-linux-gnu-
         export PAHOLE="$KERNEL_PLATFORM_FOLDER/prebuilts/kernel-build-tools/linux-x86/bin/pahole"
-        export LD=ld.lld HOSTLD=ld.lld AR=llvm-ar NM=llvm-nm 
+        # AOSP build-tools for 6.18 ship musl binaries only
+        [ -x "$PAHOLE" ] || PAHOLE="$KERNEL_PLATFORM_FOLDER/prebuilts/kernel-build-tools/linux_musl-x86/bin/pahole"
+        export LD=ld.lld HOSTLD=ld.lld AR=llvm-ar NM=llvm-nm
         export OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
-        
+
         set +u
         source "$KERNEL_PLATFORM_FOLDER/build/kernel/_setup_env.sh" 2>/dev/null || true
         set -u
+        # Kleaf's _setup_env.sh exports this, but MTK modules repos ship none: without it
+        # gendwarfksyms hashes ANDROID_KABI_RESERVE slots literally and ~2/3 of KMI CRCs drift.
+        export KBUILD_GENDWARFKSYMS_STABLE=1
+        # Kleaf's kernel_env: the Rust crate hash takes the rustc version, and stock rust_binder.ko
+        # binds to the exported _R names only if it matches
+        if [ "$KERNEL_VER" = 6.18 ]; then export RUSTC_FORCE_RUSTC_VERSION=rustc-android; fi
         
         echo '#!/bin/bash' > "$COMMON_KERNEL_FOLDER/ld-wrapper"
-        echo 'ld.lld "$@" --thinlto-jobs=$(nproc --all)' >> "$COMMON_KERNEL_FOLDER/ld-wrapper"
+        echo 'ld.lld "$@" --thinlto-jobs=$(nproc --all) ${NMS_LD_MLLVM:-}' >> "$COMMON_KERNEL_FOLDER/ld-wrapper"
         chmod +x "$COMMON_KERNEL_FOLDER/ld-wrapper"
         
         KERNEL_BUILD_DATE=$(date -u)
@@ -1977,6 +2859,9 @@ runs:
         if [ -n "${{ inputs.build_timestamp }}" ]; then
           export KBUILD_BUILD_TIMESTAMP="${{ inputs.build_timestamp }}"
           echo "📅 Using custom build timestamp: $KBUILD_BUILD_TIMESTAMP"
+        elif [ -n "${OP_KTIMESTAMP:-}" ]; then
+          export KBUILD_BUILD_TIMESTAMP="$OP_KTIMESTAMP"
+          echo "📅 Using this model's stock kernel timestamp: $KBUILD_BUILD_TIMESTAMP"
         else
           export KBUILD_BUILD_TIMESTAMP="$KERNEL_BUILD_DATE"
           echo "📅 Using current UTC build timestamp: $KBUILD_BUILD_TIMESTAMP"
@@ -2002,7 +2887,7 @@ runs:
         
         OUT=out
         mkdir -p "$OUT"
-
+        
         echo "============================================"
         echo "🔍 Compiler & ccache Verification"
         echo "============================================"
@@ -2025,7 +2910,7 @@ runs:
         
         make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" O="$OUT" gki_defconfig
         
-        LOCAL_LOCALVERSION="${CUSTOM_LOCALVERSION:--OP12-SUSFS}"
+        LOCAL_LOCALVERSION="${CUSTOM_LOCALVERSION:-}"
         if [ -n "${LOCAL_LOCALVERSION:-}" ]; then
           scripts/config --file "$OUT/.config" --set-str LOCALVERSION "${LOCAL_LOCALVERSION}"
           scripts/config --file "$OUT/.config" -d LOCALVERSION_AUTO || true
@@ -2041,11 +2926,141 @@ runs:
         fi
         
         case "$OP_BRANCH" in
-          wild/sm8750|wild/sm8850|wild/sm8845)
-            KCFLAGS_EXTRA="-mcpu=oryon-1 ${KCFLAGS_EXTRA}"
+          nms/sm8750|nms/sm8850|nms/sm8845)
+            if echo 'int main(void){return 0;}' | clang -mcpu=oryon-1 --target=aarch64-linux-gnu -fsyntax-only -x c - >/dev/null 2>&1; then
+              KCFLAGS_EXTRA="-mcpu=oryon-1 ${KCFLAGS_EXTRA}"
+              echo "🧠 -mcpu=oryon-1 enabled for $OP_BRANCH"
+            else
+              echo "::warning::$CLANG_VERSION does not accept -mcpu=oryon-1; building $OP_BRANCH generic"
+            fi
             ;;
         esac
         
+        # Only `false` turns these off. An empty value means a caller that did not set the
+        # input, and both are on by default, so it must not fail the build.
+        MLGO_ON=false
+        MLGO_ROUTE=none
+        if [ "${{ inputs.enable_mlgo }}" = false ]; then
+          echo "   MLGO regalloc advisor off: enable_mlgo=false"
+        else
+          MLGO_PROBE="${RUNNER_TEMP:-/tmp}/mlgo_probe.c"
+          MLGO_ERR="${RUNNER_TEMP:-/tmp}/mlgo_probe.err"
+          # 16 live values on purpose: a trivial function gives the allocator no eviction
+          # decision to make, so the release advisor is never consulted and the probe
+          # passes on a clang that carries no model.
+          printf '%s' 'long f(long*a){long s=0,b=1,c=2,d=3,e=4,g=5,h=6,i=7,j=8,k=9,l=10,m=11,n=12,o=13,p=14,q=15;for(int x=0;x<16;x++){s+=a[x]^b;b*=a[x]+c;c^=a[x]|d;d+=a[x]&e;e*=a[x]^g;g+=a[x]+h;h^=a[x]*i;i+=a[x]^j;j*=a[x]+k;k^=a[x]|l;l+=a[x]&m;m*=a[x]^n;n+=a[x]+o;o^=a[x]*p;p+=a[x]^q;q*=a[x]+s;}return s^b^c^d^e^g^h^i^j^k^l^m^n^o^p^q;}' > "$MLGO_PROBE"
+          if [ "${{ env.OP_LTO}}" = none ]; then
+            if clang -O2 -mllvm -regalloc-enable-advisor=release --target=aarch64-linux-gnu -c "$MLGO_PROBE" -o /dev/null >"$MLGO_ERR" 2>&1; then
+              KCFLAGS_EXTRA="-mllvm -regalloc-enable-advisor=release ${KCFLAGS_EXTRA}"
+              MLGO_ON=true
+              MLGO_ROUTE=KCFLAGS
+              echo "🧠 MLGO regalloc advisor enabled (compile time)"
+            else
+              echo "   MLGO regalloc advisor unavailable: this clang has no AOT regalloc-eviction model"
+              # A toolchain that predates the advisor rejects the flag outright, and
+              # that is a permanent, expected state for the older prebuilts -- 6 of the
+              # 82 A16 configs are on clang-r416183c (LLVM 12). Annotating it as a
+              # warning on every build of those devices just teaches you to scroll
+              # past warnings. Anything OTHER than "flag not recognised" means the
+              # advisor IS there and the probe failed for some other reason, which is
+              # worth stopping on.
+              # Two messages, both permanent and expected. clang 12 (r416183c, 6 configs)
+              # does not know the flag: "Unknown command line argument". Every other
+              # model-less toolchain knows it and has no AOT model linked in:
+              # "Requested regalloc eviction advisor analysis could be created" -- which is
+              # r450784e (13) + r487747c (33, its banner even says -mlgo) + ZyC (14) = 60 of
+              # 82 configs, measured 2026-11-08. Matching only the first string annotated
+              # those 60 on every build, which is the noise this guard exists to prevent.
+              if grep -qE "Unknown command line argument|regalloc eviction advisor analysis could" "$MLGO_ERR"; then
+                echo "   MLGO compile probe declined on $CLANG_VERSION: this toolchain carries no usable regalloc advisor (no annotation: expected, permanent)"
+              else
+                echo "::warning::MLGO compile probe declined on $CLANG_VERSION: $(tr '\n' ' ' < "$MLGO_ERR" | head -c 300)"
+              fi
+            fi
+          else
+            # Under LTO the compile step only emits bitcode and regalloc runs inside lld, in
+            # another process, so a compile-time -mllvm never reaches it. Measured on clang
+            # 21 aarch64: -mllvm -regalloc=fast at compile time changed nothing (77 insns,
+            # same as no flag), the same flag at link time changed everything (126). So it
+            # goes to the linker via ld-wrapper, and the probe has to link too.
+            if clang --target=aarch64-linux-gnu -O2 -flto=thin -fuse-ld=lld -nostdlib -shared "$MLGO_PROBE" -o /dev/null -Wl,-mllvm=-regalloc-enable-advisor=release >"$MLGO_ERR" 2>&1; then
+              export NMS_LD_MLLVM="-mllvm=-regalloc-enable-advisor=release"
+              MLGO_ON=true
+              MLGO_ROUTE=linker
+              echo "🧠 MLGO regalloc advisor enabled (link time, LTO=${{ env.OP_LTO}})"
+            else
+              echo "   MLGO regalloc advisor unavailable at link time: this lld has no AOT regalloc-eviction model"
+              # A toolchain that predates the advisor rejects the flag outright, and
+              # that is a permanent, expected state for the older prebuilts -- 6 of the
+              # 82 A16 configs are on clang-r416183c (LLVM 12). Annotating it as a
+              # warning on every build of those devices just teaches you to scroll
+              # past warnings. Anything OTHER than "flag not recognised" means the
+              # advisor IS there and the probe failed for some other reason, which is
+              # worth stopping on.
+              # Two messages, both permanent and expected. clang 12 (r416183c, 6 configs)
+              # does not know the flag: "Unknown command line argument". Every other
+              # model-less toolchain knows it and has no AOT model linked in:
+              # "Requested regalloc eviction advisor analysis could be created" -- which is
+              # r450784e (13) + r487747c (33, its banner even says -mlgo) + ZyC (14) = 60 of
+              # 82 configs, measured 2026-11-08. Matching only the first string annotated
+              # those 60 on every build, which is the noise this guard exists to prevent.
+              if grep -qE "Unknown command line argument|regalloc eviction advisor analysis could" "$MLGO_ERR"; then
+                echo "   MLGO link probe declined on $CLANG_VERSION: this toolchain carries no usable regalloc advisor (no annotation: expected, permanent)"
+              else
+                echo "::warning::MLGO link probe declined on $CLANG_VERSION: $(tr '\n' ' ' < "$MLGO_ERR" | head -c 300)"
+              fi
+            fi
+          fi
+          rm -f "$MLGO_PROBE" "$MLGO_ERR"
+        fi
+
+        AFDO_ON=false
+        AFDO_PROFILE=""
+        AFDO_ARGS=()
+        AFDO_BRANCH="$OP_BRANCH"
+        if [ "${{ inputs.enable_afdo }}" = false ]; then
+          echo "   AutoFDO off: enable_afdo=false"
+          AFDO_BRANCH=disabled
+        elif [ "$OP_KERNEL_VERSION" = 6.6 ]; then
+          echo "   AutoFDO off on 6.6: it bootloops the OnePlus 13"
+          AFDO_BRANCH=disabled
+        fi
+        case "$AFDO_BRANCH" in
+          nms/sm8750|nms/sm8850|nms/sm8845|nms/mt6991|nms/sm8735|nms/mt6789|nms/mt6993|nms/art)
+            for p in "$COMMON_KERNEL_FOLDER/gki/aarch64/afdo/kernel.afdo" "$COMMON_KERNEL_FOLDER/android/gki/aarch64/afdo/kernel.afdo"; do
+              if [ -f "$p" ]; then AFDO_PROFILE="$p"; break; fi
+            done
+            if [ -n "$AFDO_PROFILE" ]; then
+              scripts/config --file "$OUT/.config" -e AUTOFDO_CLANG
+              AFDO_ARGS=(CLANG_AUTOFDO_PROFILE="$AFDO_PROFILE")
+              AFDO_ON=true
+              echo "✅ AFDO profile: $AFDO_PROFILE"
+              nvhe="$COMMON_KERNEL_FOLDER/arch/arm64/kvm/hyp/nvhe/Makefile.nvhe"
+              if [ -f "$nvhe" ] && [ "$(clang -dumpversion | cut -d. -f1)" -ge 20 ] && ! grep -q '^AUTOFDO_PROFILE' "$nvhe"; then
+                echo 'AUTOFDO_PROFILE := n' >> "$nvhe"
+                echo "   AutoFDO off for nVHE hyp: clang >= 20 leaves .rel.llvm.call-graph-profile there, which gen-hyprel rejects"
+              fi
+            else
+              echo "::warning::No AFDO profile in tree for $OP_BRANCH; building without AutoFDO"
+            fi
+            ;;
+        esac
+
+        if [ "$OP_KERNEL_VERSION" = 6.6 ]; then
+          cv=$(echo __clang_major__ __clang_minor__ __clang_patchlevel__ | clang -E -P -x c - | awk '{print $1*10000+$2*100+$3}')
+          kc="$COMMON_KERNEL_FOLDER/init/Kconfig"
+          if [ "$cv" -ge 190103 ] && grep -q '^config CC_HAS_COUNTED_BY$' "$kc" && ! grep -q 'GKI KMI was frozen without __counted_by' "$kc"; then
+            awk '{print} /^config CC_HAS_COUNTED_BY$/{print "\t# GKI KMI was frozen without __counted_by, genksyms hashes it into CRCs"; print "\tdepends on n"}' "$kc" > "$kc.tmp" && mv "$kc.tmp" "$kc"
+            echo "   __counted_by off: the GKI 6.6 KMI CRCs were generated without it"
+          fi
+          lh="$COMMON_KERNEL_FOLDER/include/linux/list.h"
+          if [ "$AFDO_ON" = true ] && grep -q '^static inline void __list_add(struct list_head \*new,$' "$lh"; then
+            sed -i -e 's/^static inline void __list_add(struct list_head \*new,$/static __always_inline void __list_add(struct list_head *new,/' \
+                   -e 's/^static inline void list_add(struct list_head \*new, struct list_head \*head)$/static __always_inline void list_add(struct list_head *new, struct list_head *head)/' "$lh"
+            echo "   list_add/__list_add __always_inline (upstream 2780860eddec, AutoFDO section mismatch)"
+          fi
+        fi
+
         scripts/config --file "$OUT/.config" -e LTO_CLANG -d LTO_CLANG_NONE -d LTO_CLANG_THIN -d LTO_CLANG_FULL
         
         case "${{ env.OP_LTO}}" in
@@ -2058,12 +3073,77 @@ runs:
             ;;
         esac
         
-        if [ "$OP_MODEL" = "OP-N6X" ] || [ "$OP_MODEL" = "OP-N6" ] || [ "$OP_MODEL" = "OP-N6-5.15.180" ]; then
-          scripts/config --file "$OUT/.config" -d OPLUS_NFC
+        
+        disable_list=(
+          CONFIG_REGMAP_KUNIT
+          CONFIG_INPUT_KUNIT_TEST
+          CONFIG_SND_SOC_TOPOLOGY_KUNIT_TEST
+          CONFIG_SND_SOC_UTILS_KUNIT_TEST
+          CONFIG_HID_KUNIT_TEST
+          CONFIG_RTC_LIB_KUNIT_TEST
+          CONFIG_CLK_KUNIT_TEST
+          CONFIG_CLK_GATE_KUNIT_TEST
+          CONFIG_IIO_FORMAT_KUNIT_TEST
+          CONFIG_EXT4_KUNIT_TESTS
+          CONFIG_FAT_KUNIT_TEST
+        )
+
+        for sym in "${disable_list[@]}"; do
+          scripts/config --file "$OUT/.config" -d "$sym" 2>/dev/null || true
+        done
+
+        make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" O="$OUT" olddefconfig
+
+        # AFTER olddefconfig, not before. drivers/nfc/oplus_nfc calls get_project()
+        # and get_Operator_Version(), which live in the vendor modules tree and build
+        # as modules -- so the moment this driver lands in vmlinux the link dies with
+        # "undefined symbol: get_project". OnePlus flipped its Kconfig from `default n`
+        # to `default y` in the mt6835 5.15.197 sync, and gki_defconfig says nothing
+        # about the symbol, so olddefconfig turns it back on. The disable used to sit
+        # above that line and was therefore a no-op the day the default changed -- a
+        # guard that stopped working without failing. Asserted, for the same reason.
+        case "$OP_MODEL" in
+          OP-N6|OP-N6-*|OP-N6X|OP-N6X-*)
+            scripts/config --file "$OUT/.config" -d OPLUS_NFC
+            if grep -qxE 'CONFIG_OPLUS_NFC=(y|m)' "$OUT/.config"; then
+              echo "::error::OPLUS_NFC survived the disable; it links against get_project from the modules tree and will fail at vmlinux"
+              exit 1
+            fi
+            ;;
+        esac
+
+        for sym in CONFIG_SECCOMP CONFIG_SECCOMP_FILTER; do
+          grep -qx "${sym}=y" "$OUT/.config" \
+            || { echo "::error::${sym} must remain enabled for the Android app sandbox"; exit 1; }
+        done
+
+        REQUIRED_SYMS="CONFIG_KSU"
+        if [ "$AFDO_ON" = true ]; then
+          REQUIRED_SYMS="$REQUIRED_SYMS CONFIG_AUTOFDO_CLANG"
+        fi
+        case "${KERNEL_VER}" in
+          6.18|6.12|6.6|6.1|5.15|5.10)
+            [ "${{ inputs.enable_bore }}" = "true" ] && REQUIRED_SYMS="$REQUIRED_SYMS CONFIG_SCHED_BORE" ;;
+        esac
+        # KSU_SUSFS depends on THREAD_INFO_IN_TASK, so olddefconfig silently drops
+        # the whole SUSFS set on a tree that lacks it and the kernel builds without
+        # any of the hiding it was asked for. The list comes from the Apply SUSFS
+        # step, so there is one place that decides which options are expected.
+        if [ "${SUSFS_ON:-false}" = true ]; then
+          REQUIRED_SYMS="$REQUIRED_SYMS ${SUSFS_REQUIRED_SYMS:?Apply SUSFS did not publish SUSFS_REQUIRED_SYMS}"
+        fi
+        for sym in $REQUIRED_SYMS; do
+          grep -q "^${sym}=y" "$OUT/.config" \
+            || { echo "::error::${sym} was dropped by olddefconfig (not defined by the KSU source?)"; exit 1; }
+        done
+
+        if [ "$AFDO_ON" = true ]; then
+          echo "✅ AutoFDO enabled (CONFIG_AUTOFDO_CLANG=y)"
         fi
 
-        
-        make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" O="$OUT" olddefconfig
+        if [ "$OP_NMS" = true ]; then
+          bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/apply_nomount_stack.sh" assert-config
+        fi
         
         KCFLAGS="$KCFLAGS -Wno-error -pipe ${KCFLAGS_EXTRA}"
         KCPPFLAGS="$KCPPFLAGS -DCONFIG_OPTIMIZE_INLINING"
@@ -2077,6 +3157,8 @@ runs:
         echo "Optimization: ${{ inputs.optimize_level }}"
         echo "KCFLAGS: ${KCFLAGS:0:150}..."
         echo "KCPPFLAGS: ${KCPPFLAGS:0:150}..."
+        if [ "$AFDO_ON" = true ]; then echo "AutoFDO: $AFDO_PROFILE"; else echo "AutoFDO: off"; fi
+        echo "MLGO: $MLGO_ON (route: $MLGO_ROUTE)"
         echo "Timestamp: $KBUILD_BUILD_TIMESTAMP"
         echo "Workspace: $WORKSPACE"
         
@@ -2087,8 +3169,8 @@ runs:
         echo "  Compression: zstd level 3"
         echo "  Features: readonly_direct, file_clone, inode_cache, depend"
         echo "============================================"
-
-        if [ ! -d "$CCACHE_DIR" ] || [ -z "$(find "$CCACHE_DIR" -maxdepth 2 -type f -print -quit 2>/dev/null)" ]; then
+        
+        if [ ! -d "$CCACHE_DIR" ] || [ -z "$(find "$CCACHE_DIR" -type f 2>/dev/null | head -n1)" ]; then
           echo "🔥 Priming cache with header preprocessing..."
           make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" -C "$COMMON_KERNEL_FOLDER" O="$OUT" headers_install prepare 2>&1 | head -n 20 || true
           echo ""
@@ -2098,8 +3180,8 @@ runs:
         set -o pipefail
         
         if [ "${{ inputs.debug }}" == "true" ]; then
-          make V=1 LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" -j"$(nproc --all)" O="$OUT" KCFLAGS="$KCFLAGS" KCPPFLAGS="$KCPPFLAGS" CONFIG_FAKE_DISABLE="$CONFIG_FAKE_DISABLE" Image modules 2>&1 | tee build.log
-          make V=1 LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" -j"$(nproc --all)" O="$COMMON_KERNEL_FOLDER/out" KCFLAGS="$KCFLAGS" KCPPFLAGS="$KCPPFLAGS" CONFIG_FAKE_DISABLE="$CONFIG_FAKE_DISABLE" INSTALL_MOD_PATH="$COMMON_KERNEL_FOLDER/out/install" modules_install 2>&1 | tee install.log
+          make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" -j"$(nproc --all)" O="$OUT" KCFLAGS="$KCFLAGS" KCPPFLAGS="$KCPPFLAGS" "${AFDO_ARGS[@]}" Image modules 2>&1 | tee build.log
+          make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" -j"$(nproc --all)" O="$COMMON_KERNEL_FOLDER/out" KCFLAGS="$KCFLAGS" KCPPFLAGS="$KCPPFLAGS" INSTALL_MOD_PATH="$COMMON_KERNEL_FOLDER/out/install" "${AFDO_ARGS[@]}" modules_install 2>&1 | tee install.log
           
           cp build.log "$DEBUG_ARTIFACTS_FOLDER/build.log"
           cp install.log "$DEBUG_ARTIFACTS_FOLDER/install.log"
@@ -2110,7 +3192,17 @@ runs:
           
           ls -la "$DEBUG_ARTIFACTS_FOLDER"
         else
-          make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" -j"$(nproc --all)" O="$OUT" KCFLAGS="$KCFLAGS" KCPPFLAGS="$KCPPFLAGS" CONFIG_FAKE_DISABLE="$CONFIG_FAKE_DISABLE" Image 2>&1 | tee build.log
+          TARGETS=(Image)
+          # inte.ko is an external module: it needs the modules stage (Module.symvers, module.lds)
+          if [ "$KERNEL_VER" == "6.12" ]; then TARGETS+=(modules); fi
+          make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" -j"$(nproc --all)" O="$OUT" KCFLAGS="$KCFLAGS" KCPPFLAGS="$KCPPFLAGS" "${AFDO_ARGS[@]}" "${TARGETS[@]}" 2>&1 | tee build.log
+        fi
+        
+        REAL_CONFIG="$OUT/.config"
+        if [ -s "$REAL_CONFIG" ]; then
+          mkdir -p "$DEBUG_ARTIFACTS_FOLDER"
+          cp "$REAL_CONFIG" "$DEBUG_ARTIFACTS_FOLDER/real_config_${OP_MODEL}.config"
+          echo "REAL_CONFIG_FILE=$DEBUG_ARTIFACTS_FOLDER/real_config_${OP_MODEL}.config" >> "$GITHUB_ENV"
         fi
         
         BUILD_END=$(date +%s)
@@ -2144,6 +3236,224 @@ runs:
         echo "============================================"
         echo "::endgroup::"
 
+    - name: KMI check
+      id: kmi_check
+      if: ${{ always() && steps.build_kernel_step.outcome == 'success' }}
+      shell: bash
+      run: |
+        # Compares the built kernel's exported symbol CRCs with the tree's GKI ABI and
+        # fails the job on a missing symbol or changed CRC, since either stops a stock
+        # vendor module from loading. kmi_benign.tsv lists the known-harmless ones.
+        set -euo pipefail
+        cd "$COMMON_KERNEL_FOLDER"
+        ABI=""
+        for f in gki/aarch64/abi.stg android/abi_gki_aarch64.stg android/abi_gki_aarch64.xml; do
+          [ -s "$f" ] && { ABI="$f"; break; }
+        done
+        SYMVERS=""
+        for f in out/Module.symvers out/vmlinux.symvers; do
+          [ -s "$f" ] && { SYMVERS="$f"; break; }
+        done
+        R="$RUNNER_TEMP/kmi_report.txt"
+        rc=0
+        if [ -z "$ABI" ] || [ -z "$SYMVERS" ]; then
+          s="not run (abi=${ABI:-none}, symvers=${SYMVERS:-none})"
+        else
+          s=$(python3 -I "$GITHUB_WORKSPACE/.github/scripts/kmi_check.py" "$ABI" "$SYMVERS" "$R") || rc=$?
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+            s="not run (checker could not parse $ABI or $SYMVERS)"
+            rc=0
+          fi
+        fi
+        echo "KMI: $s"
+        [ -s "$R" ] && cat "$R"
+        echo "summary=$s" >> "$GITHUB_OUTPUT"
+        echo "KMI_SUMMARY=$s" >> "$GITHUB_ENV"
+        {
+          echo "### 🧬 KMI check (${OP_MODEL:-device})"
+          echo ""
+          echo "$s"
+          if [ -s "$R" ] && grep -qE '^(missing|CRC changed)' "$R"; then
+            echo ""
+            echo '```'
+            awk '/^(missing|CRC changed)/{on=1} on && n++ < 200' "$R"
+            echo '```'
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"
+        if [ "$rc" -eq 3 ]; then
+          echo "::error::KMI broken on ${OP_MODEL:-device}: $s. Stock vendor modules that import these symbols would not load."
+          exit 1
+        fi
+
+    - name: Summarize schedulers
+      id: sched_summary
+      if: ${{ always() && steps.build_kernel_step.outcome == 'success' }}
+      shell: bash
+      run: |
+        # What this device's kernel was built with, from its own .config, not
+        # from the inputs: a KMI without a patch skips the step and builds without.
+        CFG="$COMMON_KERNEL_FOLDER/out/.config"
+        if grep -qx 'CONFIG_SCHED_BORE=y' "$CFG"; then bore="✅ ${BORE_RESULT:-built in}"; else bore="❌ ${BORE_RESULT:-off}"; fi
+        if grep -qx 'CONFIG_MQ_IOSCHED_ADIOS=y' "$CFG"; then
+          if grep -qx 'CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y' "$CFG"; then adios="✅ default"; else adios="✅ built in, not default"; fi
+        else
+          adios="❌ ${ADIOS_RESULT:-off}"
+        fi
+        echo "bore=$bore" >> "$GITHUB_OUTPUT"
+        echo "adios=$adios" >> "$GITHUB_OUTPUT"
+        echo "BORE: $bore · ADIOS: $adios"
+
+    - name: Verify inte overlay was baked
+      if: ${{ env.INTE_OVERLAY_EMBEDDED == '1' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        GEN="$COMMON_KERNEL_FOLDER/out/kernel/module/module_overlay/overlay_files.c"
+        if [ ! -f "$GEN" ] || ! grep -q '\.name = "inte"' "$GEN"; then
+          echo "::error::module_overlay embedded no inte payload ($GEN); kernel would load stock inte"
+          exit 1
+        fi
+        echo "✅ overlay_files.c carries inte ($(grep -c '0x' "$GEN") data lines)"
+
+    - name: Build inte overlay module
+      id: build_inte
+      if: ${{ env.KERNEL_VER == '6.12' }}
+      continue-on-error: true
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Build neutered inte.ko (module_overlay payload)"
+        SRC="$BOUTEILLE_KERNEL_PATCHES_FOLDER/oneplus/module_overlay/inte_src"
+        if [ ! -f "$SRC/oplus_kernel_security_check.c" ]; then
+          echo "::error::inte source not found at $SRC"
+          exit 1
+        fi
+        WORK="$RUNNER_TEMP/inte_build"
+        rm -rf "$WORK"; mkdir -p "$WORK"
+        cp "$SRC/oplus_kernel_security_check.c" "$SRC/Kbuild" "$WORK/"
+        export LLVM=1 LLVM_IAS=1
+        export ARCH=arm64 SUBARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+        export AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
+        export PAHOLE="$KERNEL_PLATFORM_FOLDER/prebuilts/kernel-build-tools/linux-x86/bin/pahole"
+        WRAP="$COMMON_KERNEL_FOLDER/ld-wrapper"
+        OUT="$COMMON_KERNEL_FOLDER/out"
+        # Build Kernel adds the modules target on 6.12, which leaves
+        # Module.symvers + scripts/module.lds; the else branch is a fallback for Image-only trees.
+        if [ -s "$OUT/Module.symvers" ]; then
+          make LD="$WRAP" HOSTLD="$WRAP" -C "$COMMON_KERNEL_FOLDER" O="$OUT" M="$WORK" modules
+        else
+          echo "::warning::no Module.symvers (Image-only tree): preparing module infrastructure"
+          make LD="$WRAP" HOSTLD="$WRAP" -C "$COMMON_KERNEL_FOLDER" O="$OUT" modules_prepare
+          SYMS="$RUNNER_TEMP/inte_base.symvers"
+          cp "$OUT/vmlinux.symvers" "$SYMS"
+          make LD="$WRAP" HOSTLD="$WRAP" -C "$COMMON_KERNEL_FOLDER" O="$OUT" M="$WORK" \
+            KBUILD_EXTRA_SYMBOLS="$SYMS" modules
+        fi
+        if [ ! -f "$WORK/inte.ko" ]; then
+          echo "::error::inte.ko was not produced"
+          exit 1
+        fi
+        OUT_DIR="$GITHUB_WORKSPACE/inte_overlay_out"
+        mkdir -p "$OUT_DIR"
+        OUT_KO="inte_${ANDROID_VER}-${KERNEL_VER}.ko"
+        cp "$WORK/inte.ko" "$OUT_DIR/$OUT_KO"
+        echo "✅ built $OUT_KO ($(stat -c%s "$OUT_DIR/$OUT_KO") bytes)"
+        modinfo "$OUT_DIR/$OUT_KO" 2>/dev/null | grep -iE 'vermagic|^name|depends' || true
+        sha256sum "$OUT_DIR/$OUT_KO"
+        echo "::endgroup::"
+
+    - name: Upload inte overlay module
+      if: ${{ steps.build_inte.outcome == 'success' && (inputs.debug == true || inputs.debug == 'true') }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: inte-overlay-${{ env.ANDROID_VER }}-${{ env.KERNEL_VER }}-${{ env.OP_MODEL }}
+        path: ${{ github.workspace }}/inte_overlay_out/inte_${{ env.ANDROID_VER }}-${{ env.KERNEL_VER }}.ko
+        if-no-files-found: error
+
+    - name: Build Re-Kernel KSU module
+      id: build_rekernel
+      if: ${{ inputs.rekernel_module == true || inputs.rekernel_module == 'true' }}
+      continue-on-error: true
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Build Re-Kernel KSU module"
+        REKERNEL_SHA=ac08296174d7fb2801c0eee1084f067a34f8a0fe
+        SRC="$RUNNER_TEMP/rekernel_src"
+        WORK="$RUNNER_TEMP/rekernel_build"
+        rm -rf "$SRC" "$WORK"
+        git init -q "$SRC"
+        git -C "$SRC" fetch -q --depth 1 https://github.com/Sakion-Team/Re-Kernel.git "$REKERNEL_SHA"
+        git -C "$SRC" checkout -q FETCH_HEAD
+        cp -a "$SRC/LKM-Source" "$WORK"
+        echo 'ccflags-y += -I$(srctree)/drivers/android' >> "$WORK/Makefile"
+        export LLVM=1 LLVM_IAS=1
+        export ARCH=arm64 SUBARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+        export AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
+        export PAHOLE="$KERNEL_PLATFORM_FOLDER/prebuilts/kernel-build-tools/linux-x86/bin/pahole"
+        WRAP="$COMMON_KERNEL_FOLDER/ld-wrapper"
+        OUT="$COMMON_KERNEL_FOLDER/out"
+        if [ -s "$OUT/Module.symvers" ]; then
+          make LD="$WRAP" HOSTLD="$WRAP" -C "$COMMON_KERNEL_FOLDER" O="$OUT" M="$WORK" \
+            REKERNEL_VERSION="11.7-${REKERNEL_SHA:0:7}" modules
+        else
+          make LD="$WRAP" HOSTLD="$WRAP" -C "$COMMON_KERNEL_FOLDER" O="$OUT" modules_prepare
+          make LD="$WRAP" HOSTLD="$WRAP" -C "$COMMON_KERNEL_FOLDER" O="$OUT" M="$WORK" \
+            KBUILD_EXTRA_SYMBOLS="$OUT/vmlinux.symvers" REKERNEL_VERSION="11.7-${REKERNEL_SHA:0:7}" modules
+        fi
+        [ -f "$WORK/rekernel.ko" ] || { echo "::error::rekernel.ko was not produced"; exit 1; }
+        llvm-strip --strip-debug "$WORK/rekernel.ko"
+        KREL="$(cat "$OUT/include/config/kernel.release")"
+
+        MOD="$RUNNER_TEMP/rekernel_module"
+        rm -rf "$MOD"; mkdir -p "$MOD"
+        cp "$WORK/rekernel.ko" "$MOD/"
+        printf '%s\n' "${OP_STOCK_RELEASE:-$KREL}" > "$MOD/kernel.release"
+        cat > "$MOD/module.prop" <<EOF
+        id=rekernel
+        name=Re-Kernel
+        version=v11.7-${REKERNEL_SHA:0:7}
+        versionCode=117
+        author=XxxY
+        description=[Re-Kernel: ⏳ reboot] Wakes frozen apps for NoActive / Freezeit
+        EOF
+        cat > "$MOD/customize.sh" <<'EOF'
+        want="$(cat "$MODPATH/kernel.release")"
+        ui_print "- Built for: $want"
+        ui_print "- Running:   $(uname -r)"
+        [ "$(uname -r)" = "$want" ] || ui_print "! Kernel differs: rekernel.ko will likely refuse to load"
+        set_perm "$MODPATH/rekernel.ko" 0 0 0644
+        EOF
+        cat > "$MOD/service.sh" <<'EOF'
+        #!/system/bin/sh
+        MODDIR=${0%/*}
+        grep -q '^rekernel ' /proc/modules || insmod "$MODDIR/rekernel.ko"
+        until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 2; done
+        if grep -q '^rekernel ' /proc/modules; then st="✅"
+        elif [ "$(uname -r)" != "$(cat "$MODDIR/kernel.release")" ]; then st="❌ wrong kernel"
+        else st="❌ not loaded"; fi
+        sed -i "s|^description=.*|description=[Re-Kernel: $st] Wakes frozen apps for NoActive / Freezeit|" "$MODDIR/module.prop"
+        EOF
+
+        RK_ZIP="ReKernel_${OP_MODEL}_${ANDROID_VER}-${KERNEL_VER}.zip"
+        OUT_DIR="$GITHUB_WORKSPACE/rekernel_out"
+        mkdir -p "$OUT_DIR"
+        (cd "$MOD" && zip -qr9 "$OUT_DIR/$RK_ZIP" .)
+        echo "RK_ZIP=$RK_ZIP" >> "$GITHUB_ENV"
+        modinfo "$WORK/rekernel.ko" 2>/dev/null | grep -E '^(vermagic|depends)' || true
+        echo "✅ $RK_ZIP ($(stat -c%s "$OUT_DIR/$RK_ZIP") bytes)"
+        echo "::endgroup::"
+
+    - name: Upload Re-Kernel KSU module
+      if: ${{ steps.build_rekernel.outcome == 'success' }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ env.RK_ZIP }}
+        path: ${{ github.workspace }}/rekernel_out/${{ env.RK_ZIP }}
+        archive: false
+        compression-level: 0
+        retention-days: 7
+
     - name: 📊 ccache Post-Build Statistics
       id: ccache_stats
       if: ${{ success() && (inputs.clean == false || inputs.clean == 'false') }}
@@ -2158,13 +3468,7 @@ runs:
         ccache -c
         
         echo "Perform ccache eviction!"
-        # 0.5 days = 12 Hrs. Delete cache unused in 12 hrs. 12 hrs is considered for safety.
-        # Yes. ccache uses mtime as a store of time due to cross compatibility with different OS.
-        find "$CCACHE_DIR" -type f -mtime +0.5 -delete
-        # Remove empty layout subdirectories
-        find "$CCACHE_DIR" -type d -empty -delete
-
-        cp "${{ env.CCACHE_LOGFILE }}" "$CCACHE_DIR"
+        ccache --evict-older-than 10800s
         
         if [ "${{ inputs.debug }}" == "true" ]; then
           if [ -f "${{ env.CCACHE_LOGFILE }}" ]; then
@@ -2211,7 +3515,7 @@ runs:
         echo "## 📊 ccache Statistics" >> $GITHUB_STEP_SUMMARY
         echo "" >> $GITHUB_STEP_SUMMARY
         echo '```' >> $GITHUB_STEP_SUMMARY
-        ccache -s --verbose >> $GITHUB_STEP_SUMMARY
+        ccache -s >> $GITHUB_STEP_SUMMARY
         echo '```' >> $GITHUB_STEP_SUMMARY
 
     - name: Collect Build Stats / Validate Image
@@ -2229,7 +3533,8 @@ runs:
         fi
         
         if [ -f "$COMMON_KERNEL_FOLDER/build.log" ]; then
-          WARNINGS_COUNT="$(grep -ciE '\bwarning:' "$COMMON_KERNEL_FOLDER/build.log" || true)"
+          WARNINGS_COUNT="$(grep -iE '\bwarning:' "$COMMON_KERNEL_FOLDER/build.log" 2>/dev/null \
+            | grep -cvE '(Kconfig|defconfig):[0-9]+:warning:' || true)"
           [ -n "$WARNINGS_COUNT" ] || WARNINGS_COUNT="0"
         else
           WARNINGS_COUNT="0"
@@ -2257,12 +3562,9 @@ runs:
         BUILD_TIME="${BUILD_TIME:-0}"
         
         KERNEL_UNAME=$(strings "$IMG" | grep -E 'Linux version.*#' | tail -n1)
-        KERNEL_UNAME_SHORT=$(printf '%s\n' "$KERNEL_UNAME" | awk '{print $3}')
         echo "Kernel Uname: $KERNEL_UNAME"
-        echo "Kernel Uname Short: $KERNEL_UNAME_SHORT"
         echo "KERNEL_UNAME=$KERNEL_UNAME" >> "$GITHUB_ENV"
         
-        printf 'kernel_uname=%s\n' "$KERNEL_UNAME_SHORT" >> "$GITHUB_OUTPUT"
         printf 'warnings_count=%s\n' "$WARNINGS_COUNT" >> "$GITHUB_OUTPUT"
         printf 'image_sha256=%s\n' "$IMG_SHA256" >> "$GITHUB_OUTPUT"
         printf 'build_time=%s\n' "$BUILD_TIME" >> "$GITHUB_OUTPUT"
@@ -2301,51 +3603,16 @@ runs:
         
         sed -i 's/do.check_boot_version=.*/do.check_boot_version=1/' anykernel.sh
         
-        case "$OP_BRANCH" in
-          wild/sm8850|wild/sm8845)
-            echo "Applying BBG efisp abl whitelist control patch"
-            patch -p1 < "$KERNEL_PATCHES_FOLDER/common/bbg/0001-Enable-volume-input-to-enable-bbg-efisp-patch.patch"
-          ;;
-        esac
-
-        # Rebrand the AnyKernel3 installer (replace upstream banner, kernel.string and footer)
-        REPO_URL="${{ github.server_url }}/${{ github.repository }}"
-        cat > banner <<'EOF'
-          ___  ____  _ ____
-         / _ \|  _ \/ |___ \
-        | | | | |_) | | __) |
-        | |_| |  __/| |/ __/
-         \___/|_|   |_|_____|
-
-          KernelSU + SUSFS
-        EOF
-        sed -i "s|^kernel.string=.*|kernel.string=OP12-SUSFS Kernel by ${{ github.repository_owner }}|" anykernel.sh
-        sed -i 's/Wild Kernels Supported:/GKI Kernel Supported:/' anykernel.sh
-        # Drop the upstream footer (everything from the first bare 'ui_print " "' line) and add ours
-        sed -i '/^ui_print " "$/,$d' anykernel.sh
-        {
-          echo 'ui_print " "'
-          echo "ui_print \"OP12-SUSFS Kernel ${KERNEL_FULL_VER:-}\""
-          echo "ui_print \"${{ inputs.ksu_type }} ${KSUVER:-unknown} | SUSFS ${SUSVER:-n/a}\""
-          echo 'ui_print " "'
-          echo 'ui_print "GitHub Repository:"'
-          echo "ui_print \"$REPO_URL\""
-          echo 'ui_print " "'
-          echo 'ui_print "Thank you for using OP12-SUSFS Kernel!"'
-          echo 'ui_print " "'
-        } >> anykernel.sh
-        if grep -qiE "wild ?kernels|thewildjames|t\.me/wild" anykernel.sh banner; then
-          echo "::error::Upstream AnyKernel3 branding still present after rebrand"
-          grep -niE "wild ?kernels|thewildjames|t\.me/wild" anykernel.sh banner
-          exit 1
-        fi
-
+        
         ZIP_MODEL=$(echo "$OP_MODEL" | sed 's/-[0-9]\+\.[0-9]\+\.[0-9]\+$//')
-        if [ "${{ env.OP_SUSFS }}" = true ]; then
-          ZIP_NAME="AK3_${ZIP_MODEL}_${OP_OS_VERSION}_${KERNEL_FULL_VER}_${{ inputs.ksu_type }}_${KSUVER:-unknown}_SuSFS_${SUSVER:-unknown}.zip"
-        else
-          ZIP_NAME="AK3_${ZIP_MODEL}_${OP_OS_VERSION}_${KERNEL_FULL_VER}_${{ inputs.ksu_type }}_${KSUVER:-unknown}.zip"
-        fi
+        # The engine version belongs in the FILENAME, not only in the build
+        # summary. NM_MODULE_VERSION is what the module release is cut against,
+        # and two zips built from different engines are otherwise identical on
+        # disk -- same model, same kernel, same KSU version -- so the one in
+        # Downloads cannot be told from the one already flashed. The suffix is
+        # omitted when there is no engine to name; SUSFS is an addon on top and
+        # its version goes in the release notes and the build summary, not here.
+        ZIP_NAME="AK3_${ZIP_MODEL}_${KERNEL_FULL_VER}_${{ inputs.ksu_type }}_${KSUVER:-unknown}${NMVER:+_NMS_$NMVER}.zip"
         mkdir -p "$ARTIFACTS_FOLDER"
         
         echo "Creating flashable ZIP: $ZIP_NAME"
@@ -2381,9 +3648,7 @@ runs:
       run: |
         set -euo pipefail
         
-        # Get commit SHAs with fallback
         KSU_SHA="${KSU_COMMIT_SHA:-unknown}"
-        SUSFS_SHA="${SUSFS_COMMIT_SHA:-unknown}"
         
         {
           echo "Model: ${{ env.OP_MODEL }}"
@@ -2394,16 +3659,13 @@ runs:
           echo "Kernel Uname: ${{ env.KERNEL_UNAME }}"
           echo "Build User: ${{ env.BUILD_USER }}"
           echo "Build Host: ${{ env.BUILD_HOST }}"
-          if [ "${{ inputs.ksu_type }}" = "KSUN" ]; then
-            echo "KSUN Version: ${KSUVER:-unknown}"
-            echo "KSUN commit SHA: ${KSU_SHA:-unknown}"
-          else
-            echo "KSU Version: ${KSUVER:-unknown}"
-            echo "KSU commit SHA: ${KSU_SHA:-unknown}"
+          echo "KernelSU Next Version: ${KSUVER:-unknown}"
+          echo "KernelSU Next commit SHA: ${KSU_SHA:-unknown}"
+          if [ "${{ env.OP_NMS }}" = true ]; then
+            echo "NoMount Version: ${NMVER:-unknown}"
           fi
-          if [ "${{ env.OP_SUSFS }}" = true ]; then
+          if [ "${{ env.SUSFS_ON }}" = true ]; then
             echo "SUSFS Version: ${SUSVER:-unknown}"
-            echo "SUSFS commit SHA: $SUSFS_SHA"
           fi
           echo "Optimization: ${{ inputs.optimize_level }}"
           echo "Clean Build: ${{ inputs.clean }}"
@@ -2419,7 +3681,16 @@ runs:
           echo "Unicode Fix: ${{ env.OP_UNICODE }}"
           echo "NTSync: ${{ env.OP_NTSYNC }}"
           echo "Droidspaces: ${{ env.OP_DS }}"
-          echo "Faster SDP Charging Support: ${{ env.OP_SDP900MA }}"
+          echo "config.gz: ${{ env.STOCK_CONFIG_SPOOF }}"
+          echo ""
+          echo "=== KMI check ==="
+          echo "${KMI_SUMMARY:-not run}"
+          echo ""
+          echo "=== CVE backports ==="
+          echo "${CVE_SUMMARY:-none}"
+          if [ -s "$RUNNER_TEMP/cve_results.txt" ]; then
+            awk -F'\t' '{printf "  %-16s %-28s %s\n", $1, $2, $3}' "$RUNNER_TEMP/cve_results.txt"
+          fi
           echo ""
           echo "Image SHA256: ${{ steps.collect_stats.outputs.image_sha256 }}"
           echo "AnyKernel3 ZIP SHA256: ${{ steps.create_zip.outputs.zip_sha256 }}"
@@ -2435,8 +3706,20 @@ runs:
           echo "Artifact Name: ${{ env.ZIP_NAME }}"
         } | tee summary.txt
         
+        SUM_HEAD="🎯 <b>${{ env.OP_MODEL }}</b> — ${{ steps.save_metadata.outputs.kernel_version }}"
+        SUM_HEAD="${SUM_HEAD} · ⚡KernelSU Next ${KSUVER:-?}"
+        if [ "${{ env.OP_NMS }}" = true ]; then SUM_HEAD="${SUM_HEAD} · NoMount ${NMVER:-?}"; fi
+        if [ "${{ env.SUSFS_ON }}" = true ]; then SUM_HEAD="${SUM_HEAD} · SUSFS ${SUSVER:-?}"; fi
+        SUM_HEAD="${SUM_HEAD} · ⏱ ${{ steps.collect_stats.outputs.build_time }}s"
+        if [ "${{ steps.collect_stats.outputs.warnings_count }}" != "0" ]; then
+          SUM_HEAD="${SUM_HEAD} · ⚠️ ${{ steps.collect_stats.outputs.warnings_count }}"
+        fi
+
         {
-          echo "### 🎯 Kernel Build Summary"
+          echo "<details>"
+          echo "<summary>${SUM_HEAD}</summary>"
+          echo ""
+          echo "#### 🎯 Kernel Build Summary"
           echo ""
           echo "| Metric | Value |"
           echo "|--------|-------|"
@@ -2446,34 +3729,25 @@ runs:
           echo "| **Kernel Uname** | \`${{ env.KERNEL_UNAME }}\` |"
           echo "| **Build User** | ${{ env.BUILD_USER }} |"
           echo "| **Build Host** | ${{ env.BUILD_HOST }} |"
-          if [ "${{ inputs.ksu_type }}" = "KSUN" ]; then
-            echo "| **KSUN Version** | ${KSUVER:-unknown} |"
-          else
-            echo "| **KSU Version** | ${KSUVER:-unknown} |"
-          fi
+          echo "| **KernelSU Next Version** | ${KSUVER:-unknown} |"
           
           if [ "$KSU_SHA" != "unknown" ]; then
-            if [ "${{ inputs.ksu_type }}" = "KSUN" ]; then
-              echo "| **KSUN Commit** | [\`${KSU_SHA:0:8}\`](https://github.com/KernelSU-Next/KernelSU-Next/commit/$KSU_SHA) |"
-            else
-              echo "| **KSU Commit** | [\`${KSU_SHA:0:8}\`](https://github.com/tiann/KernelSU/commit/$KSU_SHA) |"
-            fi
+            echo "| **KernelSU Next Commit** | [\`${KSU_SHA:0:8}\`](https://github.com/KernelSU-Next/KernelSU-Next/commit/$KSU_SHA) |"
           else
-            echo "| **KSU Commit** | unknown |"
+            echo "| **KernelSU Next Commit** | unknown |"
           fi
           
-          if [ "${{ env.OP_SUSFS }}" = true ]; then
+          if [ "${{ env.OP_NMS }}" = true ]; then
+            echo "| **NoMount Version** | ${NMVER:-unknown} |"
+          fi
+
+          if [ "${{ env.SUSFS_ON }}" = true ]; then
             echo "| **SUSFS Version** | ${SUSVER:-unknown} |"
-            
-            if [ "$SUSFS_SHA" != "unknown" ]; then
-              echo "| **SUSFS Commit** | [\`${SUSFS_SHA:0:8}\`](https://gitlab.com/simonpunk/susfs4ksu/-/commit/$SUSFS_SHA) |"
-            else
-              echo "| **SUSFS Commit** | unknown |"
-            fi
+            echo "| **SUSFS Commit** | [\`${SUSFS_COMMIT_SHA:0:8}\`](https://gitlab.com/simonpunk/susfs4ksu/-/commit/${SUSFS_COMMIT_SHA}) |"
           fi
           
           echo ""
-          echo "### 🔧 OnePlus Features"
+          echo "#### 🔧 OnePlus Features"
           echo ""
           echo "| Feature | Status |"
           echo "|---------|--------|"
@@ -2487,10 +3761,10 @@ runs:
           echo "| **Unicode Fix** | ${{ env.OP_UNICODE }} |"
           echo "| **NTSync** | ${{ env.OP_NTSYNC }} |"
           echo "| **Droidspaces** | ${{ env.OP_DS }} |"
-          echo "| **Faster SDP Charging Support** | ${{ env.OP_SDP900MA }} |"
+          echo "| **config.gz** | ${{ env.STOCK_CONFIG_SPOOF }} |"
           
           echo ""
-          echo "### 📊 Build Metrics"
+          echo "#### 📊 Build Metrics"
           echo ""
           echo "| Metric | Value |"
           echo "|--------|-------|"
@@ -2508,7 +3782,10 @@ runs:
           echo "| **Compiler** | \`${CLANG_VERSION:-unknown}\` |"
           echo "| **Artifact Name** | \`${{ env.ZIP_NAME }}\` |"
           echo "| **AnyKernel3 SHA256** | \`${{ steps.create_zip.outputs.zip_sha256 }}\` |"
+          echo ""
+          echo "</details>"
         } >> "$GITHUB_STEP_SUMMARY"
+
 
     - name: Upload Debug Artifacts
       if: ${{ always() && !cancelled() && inputs.debug == 'true' }}
@@ -2527,7 +3804,7 @@ runs:
         path: ${{ env.ARTIFACTS_FOLDER }}/${{ env.ZIP_NAME }}
         archive: false
         compression-level: 0
-        retention-days: 90
+        retention-days: 7
 
     - name: Upload ccache log
       if: success() && inputs.debug == 'true' && steps.build_kernel_step.conclusion == 'success'
@@ -2546,14 +3823,84 @@ runs:
         path: main-source
         fetch-depth: 1
 
+    - name: Normalize ccache before saving
+      if: ${{ always() && steps.build_kernel_step.conclusion == 'success' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Normalize ccache before saving"
+
+        unset CCACHE_DEPEND              || true
+        unset CCACHE_READONLY_DIRECT     || true
+        unset CCACHE_COMPRESSION         || true
+        unset CCACHE_COMPRESSION_LEVEL   || true
+        unset CCACHE_FILE_CLONE          || true
+        unset CCACHE_INODE_CACHE         || true
+
+        {
+          echo "CCACHE_COMPILERCHECK=content"
+          echo "CCACHE_COMPRESS=true"
+          echo "CCACHE_COMPRESSLEVEL=3"
+          echo "CCACHE_DIRECT=true"
+          echo "CCACHE_FILECLONE=true"
+          echo "CCACHE_NOINODECACHE=true"
+          echo "CCACHE_NOREADONLY_DIRECT=true"
+          echo "CCACHE_NOHASHDIR=true"
+          echo "CCACHE_IGNOREOPTIONS=--sysroot*"
+        } >> "$GITHUB_ENV"
+
+        if [ -d "${CCACHE_DIR:-}" ]; then
+          echo "ccache directory: $CCACHE_DIR"
+          echo "Size before cleanup:"
+          du -sh "$CCACHE_DIR" || true
+
+          ccache -c || true
+          ccache --evict-older-than 10800s || true
+
+          echo "Size after cleanup:"
+          du -sh "$CCACHE_DIR" || true
+        else
+          echo "No ccache directory found."
+        fi
+
+        echo "::endgroup::"
+
     - name: Save ccache cache
       if: always() && steps.build_kernel_step.conclusion == 'success'
       uses: ./action-source/.github/actions/cache/save
       with:
         cache_path: ${{ env.CCACHE_DIR }}
-        cache_key: ${{ inputs.ksu_type }}-v3-${{ env.OP_MODEL }}-${{ env.OP_OS_VERSION }}-${{ env.KERNEL_FULL_VER }}-${{ env.CLANG_VERSION_SHORT }}
+        cache_key: ${{ inputs.ksu_type }}-v4-${{ env.OP_MODEL }}-${{ env.OP_OS_VERSION }}-${{ env.KERNEL_FULL_VER }}-${{ env.CCACHE_FLAG_FP }}-${{ env.CLANG_VERSION_SHORT }}
         cache_bucket: "ccache-cache"
         debug: ${{ inputs.debug }}
         github_token: ${{ inputs.github_token }}
         working_dir: "./main-source"
         compression_level: 6
+
+    - name: 🧹 Cleanup on failure
+      if: ${{ failure() }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Cleanup on failure"
+
+        echo "Build failed — cleaning up large temporary artifacts to free runner disk space"
+
+        if [ -d "${COMMON_KERNEL_FOLDER:-}/out" ]; then
+          echo "Removing build output: $COMMON_KERNEL_FOLDER/out"
+          rm -rf "$COMMON_KERNEL_FOLDER/out" || true
+        fi
+
+
+        if [ -d "${KERNEL_PATCHES_FOLDER:-}" ]; then
+          echo "Removing kernel patches: $KERNEL_PATCHES_FOLDER"
+          rm -rf "$KERNEL_PATCHES_FOLDER" || true
+        fi
+
+        rm -f /tmp/ksun_setup_*.sh /tmp/bbg_setup_*.sh /tmp/clone_log_* || true
+
+        echo ""
+        echo "Disk usage after cleanup:"
+        df -h "$GITHUB_WORKSPACE" || true
+
+        echo "::endgroup::"

@@ -1,8 +1,19 @@
 name: Build and Release OnePlus 12 Kernels
 
+run-name: >-
+  ${{ github.event.inputs.op_target_model != '' && github.event.inputs.op_target_model || github.event.inputs.op_model }}
+  • KSUN
+  • ${{ github.event.inputs.build_timestamp != '' && github.event.inputs.build_timestamp || 'auto timestamp' }}
+
 permissions:
   contents: write
   actions: write
+
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event.inputs.make_release == 'true' && 'release' || 'test' }}-${{ github.ref
+    }}-${{ github.event.inputs.op_target_model || github.event.inputs.op_model }}
+  cancel-in-progress: ${{ github.event.inputs.make_release != 'true' }}
 
 on:
   workflow_dispatch:
@@ -24,22 +35,46 @@ on:
           - ALL
           - android14-6.1
         default: OP12-A17
+      op_target_model:
+        description: 'Optional exact/prefix model, or a comma-separated list: OP12, OP13-CPH, OP-NORD-4, OP12-6.1.118, or "OP-ACE-2,OP-SNAPDRAGON-6.12.81". Case-sensitive. Empty = all.'
+        required: false
+        type: string
+        default: ''
+      same_firmware_kernels:
+        description: 'Also build the newer kernels made for a selected config''s firmware: OP-SNAPDRAGON-6.12.69 adds its 6.12.81 and 6.12.92. Untick to build the target alone.'
+        required: false
+        type: boolean
+        default: true
       ksu_options:
-        description: 'Enter KernelSU build json'
+        description: 'Enter KernelSU Next build json. hash = a branch (dev) or a 40-char SHA. Floats with susfs_ref -- pin BOTH or neither; see susfs_ref below.'
         required: true
         type: string
-        default: '[{"type":"ksun","hash":"dev"}]'
+        default: '[{"type":"KSUN","hash":"dev"}]'
       optimize_level:
         description: "Compiler optimization level"
         required: true
         type: choice
         options: [O2, O3]
         default: O2
-      mlgo:
-        description: 'Do you want to enable mlgo? [Machine Learning Guided Optimization]'
+      enable_mlgo:
+        description: 'MLGO (ML-guided register allocation). ON by default; compile-time flag on targets.'
         required: false
         type: boolean
         default: true
+      enable_afdo:
+        description: 'AutoFDO (AOSP profile-guided codegen). ON by default.'
+        required: false
+        type: boolean
+        default: true
+      build_timestamp:
+        description: 'Custom kernel build timestamp for uname -a, applied to EVERY device (e.g. "Fri Dec 5 02:05:55 UTC 2025"). Leave empty to use each model''s own stock timestamp from its config (ktimestamp), falling back to the current time.'
+        type: string
+        default: ''
+      mirror_toolchains:
+        description: 'Force toolchain sync before build — REQUIRED on the first run to populate the toolchain cache (auto-on for releases; ~99% of later test runs do not need it)'
+        required: false
+        type: boolean
+        default: false
       clean_build:
         description: 'Clean build (no ccache)'
         type: boolean
@@ -49,35 +84,60 @@ on:
         required: false
         type: boolean
         default: false
-      mirror_toolchains:
-        description: 'Do you want to sync toolchains before build? [99% runs not required]'
+      susfs_ref:
+        description: 'simonpunk/susfs4ksu ref to patch SUSFS into every kernel. auto = the gki branch matching each device, a branch/tag/40-char SHA pins it (a release you want to reproduce should pass a SHA), off (also none or -1) = build without SUSFS.'
+        required: false
+        type: string
+        # UNPINNED 2026-11-15, with ksu_options above, as a pair. The pin's own
+        # condition -- "unpin only together with a fix set that declares the new
+        # enable patch" -- is met: next/susfs_fix_patches/v2.4.0-9b0b13f declares
+        # enable-patch sha256 601de796, and the pair KSUN 7ccf6147 (dev) + susfs
+        # 9b0b13f (auto) was measured: the enable patch leaves 8 rejects, all 8 fix
+        # patches apply at -F0, zero leftover. selinux_hide.c does not even reject on
+        # dev -- dev carries ksu_selinux_hide_keep_backup, which the pinned a1289e4b
+        # lacked, and that one difference is what broke mixed-half builds (pinned
+        # KSUN + susfs=auto, run 43742890550).
+        # WARNING: both refs float again, so a move on either side can break the fix
+        # set. nms-canary.yml builds current upstream weekly and is the tripwire. To
+        # reproduce a specific release pass an explicit sha for BOTH -- never pin one
+        # half, which is the exact failure above.
+        default: auto
+      rekernel_module:
+        description: 'Also build Re-Kernel as a KSU module (ReKernel_<device>_*.zip) and attach it to the release. Only does something with an app freezer such as NoActive or Freezeit.'
         required: false
         type: boolean
         default: false
-      build_timestamp:
-        description: 'Custom kernel build timestamp for uname -a (e.g. "Tue Feb 10 10:01:02 UTC 2026"). Leave empty for current time.'
+      enable_adios:
+        description: 'Enable ADIOS I/O scheduler support (5.10/5.15/6.1/6.6/6.12/6.18 kernels)'
+        required: false
+        type: boolean
+        default: true
+      enable_bore:
+        description: 'Apply the KMI-safe BORE scheduler (6.18/6.12/6.6/6.1/5.15/5.10). ON by default.'
+        required: false
+        type: boolean
+        default: true
+      bore_default_on:
+        description: 'Start BORE active (sched_bore=1). ON by default.'
+        required: false
+        type: boolean
+        default: true
+      nomount_ref:
+        description: 'NoMount-Suite branch/ref for the Prism engine src + patches (default main; set a branch to validate it before it is released). The engine ships inside the Suite repo, under hookless/.'
+        required: false
         type: string
-        default: ''
-      android12-5_10_susfs_branch_or_commit:
-        description: 'Enter SusFS Branch or commit hash for android12-5.10'
+        default: main
+      patches_ref:
+        description: 'kernel_patches branch/ref for the _ghost/_hook/_pathhide cloaks and the apply script (default main; set a test branch to validate before merge)'
+        required: false
         type: string
-        default: ''
-      android13-5_15_susfs_branch_or_commit:
-        description: 'Enter SusFS Branch or commit hash for android13-5.15'
-        type: string
-        default: ''
-      android14-6_1_susfs_branch_or_commit:
-        description: 'Enter SusFS Branch or commit hash for android14-6.1'
-        type: string
-        default: ''
-      android15-6_6_susfs_branch_or_commit:
-        description: 'Enter SusFS Branch or commit hash for android15-6.6'
-        type: string
-        default: ''
-      android16-6_12_susfs_branch_or_commit:
-        description: 'Enter SusFS Branch or commit hash for android16-6.12'
-        type: string
-        default: ''
+        default: main
+      spoof_config_gz:
+        description: 'Report a stock config at /proc/config.gz instead of the real one (hides CONFIG_NOMOUNT, KSU, SUSFS, ADIOS). config = per device config stock_config key, on = every device built, off = never.'
+        required: false
+        type: choice
+        options: [config, 'on', 'off']
+        default: config
 
 jobs:
   set-op-model:
@@ -86,35 +146,31 @@ jobs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
       device_count: ${{ steps.set-matrix.outputs.count }}
       active_gki_keys: ${{ steps.set-matrix.outputs.active_gki_keys }}
-      susfs_hash_android12_5_10: ${{ steps.set-matrix.outputs.susfs_hash_android12_5_10 }}
-      susfs_hash_android13_5_15: ${{ steps.set-matrix.outputs.susfs_hash_android13_5_15 }}
-      susfs_hash_android14_6_1:  ${{ steps.set-matrix.outputs.susfs_hash_android14_6_1 }}
-      susfs_hash_android15_6_6:  ${{ steps.set-matrix.outputs.susfs_hash_android15_6_6 }}
-      susfs_hash_android16_6_12: ${{ steps.set-matrix.outputs.susfs_hash_android16_6_12 }}
       ksu_resolved_hash:    ${{ steps.set-matrix.outputs.ksu_resolved_hash }}
       ksu_options_normalized: ${{ steps.set-matrix.outputs.ksu_options_normalized }}
-      susfs_base_version: ${{ steps.set-matrix.outputs.susfs_base_version }}
+      nomount_version: ${{ steps.set-matrix.outputs.nomount_version }}
+      susfs_version: ${{ steps.set-matrix.outputs.susfs_version }}
+      susfs_plan: ${{ steps.set-matrix.outputs.susfs_plan }}
     env:
       GH_TOKEN: ${{ github.token }}
       GH_HTTP_TIMEOUT: 600
     steps:
       - name: 📥 Checkout Code (to access configs/)
         uses: actions/checkout@v6
-        with:
-          sparse-checkout: |
-            configs/
-          sparse-checkout-cone-mode: false
 
       - name: 🔍 Generate build matrix
         id: set-matrix
         shell: bash
+        env:
+          BUILD_TIMESTAMP_INPUT: ${{ github.event.inputs.build_timestamp }}
         run: |
           set -euo pipefail
           echo "::group::Matrix generation"
           
           input="${{ github.event.inputs.op_model }}"
+          target_model="${{ github.event.inputs.op_target_model }}"
           ksu_options_raw='${{ github.event.inputs.ksu_options }}'
-          if ! ksu_options_normalized=$(echo "$ksu_options_raw" | jq -c 'map(if .type then .type |= ascii_upcase | if .hash == null then if .type == "KSUN" then .hash = "dev" elif .type == "KSU" then .hash = "main" else .hash end else . end else error("No type found") end)' 2>&1); then
+          if ! ksu_options_normalized=$(echo "$ksu_options_raw" | jq -c 'map(if .type then .type |= ascii_upcase | if .hash == null then .hash = "dev" else . end else error("No type found") end)' 2>&1); then
             echo "::error::ksu_options validation failed: $ksu_options_normalized"
             exit 1
           fi
@@ -152,12 +208,10 @@ jobs:
             ALL|A14+15+16)
               ;;
             android*-*.*)
-              # Extract android version and kernel version
               IFS='-' read -r av kv <<< "$input"
-              
-              # Build android*-* for A15, A16, and A17
+
               jq_filter="map(select(.os_version == \"A15\" or .os_version == \"A16\" or .os_version == \"A17\")) | map(select(.android_version == \"$av\" and .kernel_version == \"$kv\"))"
-              
+
               echo "ℹ️  Android-Kernel filter applied: $av-$kv"
               echo "   Restricted to: A15, A16, and A17 only"
               ;;
@@ -168,6 +222,53 @@ jobs:
           esac
           
           filtered=$(jq -c "$jq_filter" matrix.json)
+
+          if [ -n "$target_model" ]; then
+            echo "🎯 Target model filter enabled: $target_model"
+            echo "   Matching exact model OR model-<kernel version> (OP13 -> OP13-6.6.89, not OP13-X); comma-separated list allowed."
+            filtered=$(echo "$filtered" | jq -c --arg target "$target_model" '
+              ($target | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) as $targets
+              | map(select(. as $row
+                  | $targets
+                  | map(. as $t | $row.model == $t or (($row.model | startswith($t + "-")) and ($row.model[($t | length) + 1:] | test("^[0-9]"))))
+                  | any))
+            ')
+            # A config whose stock_release is a selected config's own banner is made for
+            # the same firmware (6.12.81/.92 report 6.12.69), so it rides along.
+            if [ "${{ github.event.inputs.same_firmware_kernels }}" != "false" ]; then
+              pool=$(jq -c "$jq_filter" matrix.json)
+              expanded=$(jq -c --argjson pool "$pool" '
+                def sub_re: "-[0-9]+\\.[0-9]+\\.[0-9]+$";
+                def base: .model | sub(sub_re; "");
+                . as $sel
+                | ($sel | map(select(.uname and (.model | test(sub_re))))
+                        | map({b: base, fw: ((.model | capture("-(?<v>[0-9]+\\.[0-9]+\\.[0-9]+)$").v) + "-" + .android_version + "-" + .uname)})) as $fws
+                | ($sel | map(.model)) as $have
+                | $sel + ($pool | map(select(. as $r
+                    | ($have | index($r.model)) == null
+                      and ($fws | any(.b == ($r | base) and .fw == $r.stock_release)))))
+              ' <<< "$filtered")
+              added=$(jq -r --argjson before "$filtered" '[.[].model] - [$before[].model] | join(", ")' <<< "$expanded")
+              if [ -n "$added" ]; then
+                echo "➕ Also building $added: made for the firmware of a selected config (untick same_firmware_kernels to skip)"
+                filtered="$expanded"
+              fi
+            fi
+          else
+            echo "ℹ️  No target model selected. Building all configs matching op_model='$input'."
+          fi
+
+          # Two configs for one device that resolve to the same sublevel build
+          # the same AK3 zip and collide on its name. See .github/scripts/dedupe_matrix.py.
+          echo "$filtered" > matrix_filtered.json
+          if python3 -I .github/scripts/dedupe_matrix.py matrix_filtered.json \
+               -o matrix_deduped.json --manifests manifests; then
+            filtered=$(cat matrix_deduped.json)
+          else
+            echo "::warning::matrix dedupe failed; keeping every leg"
+          fi
+          rm -f matrix_filtered.json matrix_deduped.json
+
           count=$(jq 'length' <<<"$filtered")
           
           filtered=$(echo "$filtered" | jq '
@@ -177,8 +278,13 @@ jobs:
             )
           ')
           
+          if [ -n "${BUILD_TIMESTAMP_INPUT:-}" ] && [ "$count" -gt 1 ]; then
+            echo "::error::build_timestamp is applied to EVERY device in the run and would override each model's own stock ktimestamp on all $count of them. Narrow the run with op_target_model, or leave build_timestamp empty to use each config's ktimestamp."
+            exit 1
+          fi
+
           if [ "$count" -eq 0 ]; then
-            echo "::error::No config files found for input '$input' after applying filters!"
+            echo "::error::No config files found for op_model='$input' and op_target_model='${target_model:-<empty>}' after applying filters!"
             echo ""
             echo "Available configurations:"
             jq -r '.[] | "  - \(.model) (\(.os_version), \(.android_version)-\(.kernel_version))"' matrix.json
@@ -188,7 +294,6 @@ jobs:
           echo "$filtered" | jq '.' > matrix.json
           echo "$ksu_options_normalized" > ksu_temp.json
           
-          # For each device + each ksu option → one combined entry
           merged_matrix=$(jq -n \
             --slurpfile devices matrix.json \
             --slurpfile ksu_list ksu_temp.json \
@@ -207,13 +312,8 @@ jobs:
           ksu_type=$(echo "$ksu_options_normalized" | jq -r '.[0].type')
           ksu_ref=$(echo "$ksu_options_normalized" | jq -r '.[0].hash')
           
-          if [ "$ksu_type" == "KSUN" ]; then
-            KSU_REPO_OWNER="KernelSU-Next"
-            KSU_REPO_NAME="KernelSU-Next"
-          else
-            KSU_REPO_OWNER="tiann"
-            KSU_REPO_NAME="KernelSU"
-          fi
+          KSU_REPO_OWNER="KernelSU-Next"
+          KSU_REPO_NAME="KernelSU-Next"
           
           HEAD_REF="refs/heads/${ksu_ref}"
           TAG_REF="refs/tags/${ksu_ref}"
@@ -233,8 +333,8 @@ jobs:
           echo "Resolving $ksu_type hash ($ksu_ref)..."
           
           until [ $RETRY_COUNT -ge $MAX_RETRIES ]; do
-            RESULT=$(gh api graphql -f query="$QUERY" -f owner="$KSU_REPO_OWNER" -f name="$KSU_REPO_NAME" -f headRef="$HEAD_REF" -f tagRef="$TAG_REF" -f objRef="$ksu_ref" 2>/dev/null)
-            EXIT_CODE=$?
+            EXIT_CODE=0
+            RESULT=$(gh api graphql -f query="$QUERY" -f owner="$KSU_REPO_OWNER" -f name="$KSU_REPO_NAME" -f headRef="$HEAD_REF" -f tagRef="$TAG_REF" -f objRef="$ksu_ref" 2>/dev/null) || EXIT_CODE=$?
             
             if [ $EXIT_CODE -eq 0 ] && [ ! -z "$RESULT" ]; then
               echo "  ✅ API Success"
@@ -261,152 +361,90 @@ jobs:
           echo "  ✅ Resolved: $ksu_type/$ksu_ref → $resolved_sha"
           echo "ksu_resolved_hash=$resolved_sha" >> "$GITHUB_OUTPUT"
           
-          # Inject ksu_resolved_hash into each device in the matrix
           merged_matrix=$(echo "$merged_matrix" | jq  --arg resolved_sha "$resolved_sha" 'map(.ksu_resolved_hash = $resolved_sha)')
-          
-          # SUSFS hash fetch
-          SUSFS_REPO="https://gitlab.com/simonpunk/susfs4ksu.git"
-          
-          declare -A default_branches=(
-            ["android12-5.10"]="gki-android12-5.10"
-            ["android13-5.15"]="gki-android13-5.15"
-            ["android14-6.1"]="gki-android14-6.1"
-            ["android15-6.6"]="gki-android15-6.6"
-            ["android16-6.12"]="gki-android16-6.12"
-          )
-          
-          declare -A user_inputs=(
-            ["android12-5.10"]="${{ inputs.android12-5_10_susfs_branch_or_commit }}"
-            ["android13-5.15"]="${{ inputs.android13-5_15_susfs_branch_or_commit }}"
-            ["android14-6.1"]="${{ inputs.android14-6_1_susfs_branch_or_commit }}"
-            ["android15-6.6"]="${{ inputs.android15-6_6_susfs_branch_or_commit }}"
-            ["android16-6.12"]="${{ inputs.android16-6_12_susfs_branch_or_commit }}"
-          )
           
           mapfile -t active_keys < <(
             echo "$merged_matrix" \
-              | jq -r '.[] | select(.susfs == true) | "\(.android_version)-\(.kernel_version)"' \
+              | jq -r '.[] | select(.NMS == true) | "\(.android_version)-\(.kernel_version)"' \
               | sort -u
           )
-          
-          echo "🔍 Resolving SUSFS hashes for: ${active_keys[*]:-none}"
-          
-          declare -A susfs_hashes
-          declare -A susfs_versions_per_key
-          
-          for key in "${active_keys[@]}"; do
-            default_val="${default_branches[$key]}"
-            user_val="${user_inputs[$key]:-$default_val}"
-            
-            # Resolve over the git protocol: GitLab's API/raw endpoints are rate-limited
-            # per IP for unauthenticated traffic (HTTP 429 on shared GitHub runners).
-            MAX_RETRIES=3
-            RETRY_COUNT=0
-            resolved=""
-            SUSFS_GIT_DIR=$(mktemp -d)
-            git -C "$SUSFS_GIT_DIR" init -q
 
-            until [ $RETRY_COUNT -ge $MAX_RETRIES ]; do
-              if git -C "$SUSFS_GIT_DIR" fetch -q --depth 1 --filter=blob:none "$SUSFS_REPO" "$user_val"; then
-                resolved=$(git -C "$SUSFS_GIT_DIR" rev-parse FETCH_HEAD 2>/dev/null || true)
-                if [ -n "$resolved" ]; then
-                  echo "  ✅ Query for $key Success"
+          echo "🔍 NoMount (hookless) enabled for: ${active_keys[*]:-none}"
 
-                  if [ "${{ inputs.make_release }}" = "true" ]; then
-                    extracted=$(git -C "$SUSFS_GIT_DIR" show FETCH_HEAD:kernel_patches/include/linux/susfs.h 2>/dev/null | grep '#define SUSFS_VERSION' | awk -F'"' '{print $2}' || true)
-                    susfs_versions_per_key[$key]="${extracted:-unknown}"
-                    echo "  ✅ $key → SUSFS_VERSION = ${extracted:-unknown}"
-                  fi
-
-                  break
-                fi
-              fi
-
-              RETRY_COUNT=$((RETRY_COUNT + 1))
-              echo "::warning::SUSFS git fetch failed (Attempt $RETRY_COUNT/$MAX_RETRIES). Retrying..."
-              sleep $((RETRY_COUNT * 5))
-            done
-            rm -rf "$SUSFS_GIT_DIR"
-            
-            # Final Validation — SUSFS hash
-            if [ -z "$resolved" ] || [ "$resolved" = "null" ]; then
-              echo "::error::Could not resolve SUSFS ref '$user_val' for $key on GitLab."
-              exit 1
-            fi
-            
-            # Final Validation — SUSFS version
-            if [ "${{ inputs.make_release }}" = "true" ] && [ "${susfs_versions_per_key[$key]:-unknown}" = "unknown" ]; then
-              echo "::error::Could not extract SUSFS_VERSION from susfs.h for '$key' after $MAX_RETRIES attempts. Cannot proceed with release."
-              exit 1
-            fi
-            
-            susfs_hashes["$key"]="$resolved"
-            echo "  ✅ Resolved: $key → $resolved"
-          done
-          
-          # Write CSV list of active GKI versions
           active_gki_keys_csv=$(IFS=','; echo "${active_keys[*]:-}")
           echo "active_gki_keys=$active_gki_keys_csv" >> "$GITHUB_OUTPUT"
-          
-          # Write hash to GITHUB_OUTPUT
-          echo "susfs_hash_android12_5_10=${susfs_hashes[android12-5.10]:-unknown}" >> "$GITHUB_OUTPUT"
-          echo "susfs_hash_android13_5_15=${susfs_hashes[android13-5.15]:-unknown}" >> "$GITHUB_OUTPUT"
-          echo "susfs_hash_android14_6_1=${susfs_hashes[android14-6.1]:-unknown}"   >> "$GITHUB_OUTPUT"
-          echo "susfs_hash_android15_6_6=${susfs_hashes[android15-6.6]:-unknown}"   >> "$GITHUB_OUTPUT"
-          echo "susfs_hash_android16_6_12=${susfs_hashes[android16-6.12]:-unknown}" >> "$GITHUB_OUTPUT"
-          
-          # SUSFS_VERSION — only when releasing
-          if [ "${{ inputs.make_release }}" = "true" ]; then
-            susfs_base_version="unknown"
-            for key in "${active_keys[@]}"; do
-              ver="${susfs_versions_per_key[$key]:-unknown}"
-              if [ "$ver" != "unknown" ]; then
-                susfs_base_version="$ver"
+
+          NM_HDR_URL="https://raw.githubusercontent.com/Bouteillepleine/NoMount-Suite/${{ inputs.nomount_ref || 'main' }}/hookless/src/nomount.h"
+          nomount_version="unknown"
+
+          for attempt in 1 2 3; do
+            hdr="$(curl -fsSL --max-time 30 "$NM_HDR_URL" || true)"
+            if [ -n "$hdr" ]; then
+              nomount_version="$(printf '%s\n' "$hdr" \
+                | sed -n 's/^#define[[:space:]]\+NM_MODULE_VERSION[[:space:]]\+"\([^"]*\)".*/\1/p' \
+                | head -n1)"
+              if [ -n "$nomount_version" ]; then
                 break
               fi
-            done
-            
-            if [ "$susfs_base_version" = "unknown" ]; then
-              echo "::error::Could not extract SUSFS_VERSION from susfs.h for any active GKI key. Cannot proceed with release."
-              exit 1
             fi
-            
-            # make_release=true: mismatch is a hard error — prevents wrong tag
-            for key in "${active_keys[@]}"; do
-              key_ver="${susfs_versions_per_key[$key]:-unknown}"
-              if [ "$key_ver" != "$susfs_base_version" ]; then
-                echo "::error::SUSFS version mismatch: '$key' has '$key_ver', expected '$susfs_base_version'. Align refs before releasing."
-                exit 1
+            nomount_version="unknown"
+            echo "  ⚠️  Attempt $attempt: could not read NM_MODULE_VERSION, retrying..."
+            sleep 5
+          done
+
+          echo "  ✅ NoMount version: $nomount_version"
+
+          # SUSFS version per kernel branch, read before anything builds so the
+          # plan can state it. susfs4ksu version-bumps each gki-* branch
+          # separately, so they can disagree; the keys come from the matrix that
+          # was just built rather than a parallel list that could drift.
+          susfs_plan="off"
+          susfs_version=""
+          SUSFS_REF='${{ inputs.susfs_ref }}'
+          # An empty susfs_ref means no SUSFS, but a workflow_dispatch string
+          # input that arrives empty is replaced by its declared default, so
+          # that branch was unreachable from the UI and the API alike. Take an
+          # explicit sentinel instead; -1 is what the standalone builder uses.
+          case "$SUSFS_REF" in off|none|-1) SUSFS_REF="" ;; esac
+          if [ -n "$SUSFS_REF" ]; then
+            susfs_plan=""
+            for key in $(echo "$merged_matrix" | jq -r '.[] | "\(.android_version)-\(.kernel_version)"' | sort -u); do
+              branch="gki-$key"
+              ref="$SUSFS_REF"; [ "$ref" = auto ] && ref="$branch"
+              ver=""
+              # The || true below is what makes these attempts happen. This step
+              # runs under `set -euo pipefail`, so without it a curl -f that gets
+              # an HTTP error returns 22, pipefail hands 22 to the assignment, and
+              # errexit kills the whole matrix job on attempt 1 -- the retries and
+              # the ${ver:-unknown} fallback never run. One throttled GitLab reply
+              # took down a 90-leg dispatch that way (run 41499457662). The version
+              # string only feeds susfs_plan in the summary, so unknown beats dead.
+              for attempt in 1 2 3; do
+                ver="$(curl -fsSL --max-time 30 "https://gitlab.com/simonpunk/susfs4ksu/-/raw/$ref/kernel_patches/include/linux/susfs.h" 2>/dev/null \
+                  | sed -n 's/^#define[[:space:]]\+SUSFS_VERSION[[:space:]]\+"\([^"]*\)".*/\1/p' | head -n1 || true)"
+                [ -n "$ver" ] && break
+                sleep 5
+              done
+              echo "  SUSFS $branch @ $ref: ${ver:-unknown}"
+              susfs_plan="${susfs_plan:+$susfs_plan · }$branch ${ver:-unknown}"
+              if [ -z "$susfs_version" ]; then
+                susfs_version="${ver:-unknown}"
+              elif [ "$susfs_version" != "${ver:-unknown}" ]; then
+                susfs_version="mixed"
               fi
             done
-            
-            echo "susfs_base_version=$susfs_base_version" >> "$GITHUB_OUTPUT"
+            [ "$SUSFS_REF" = auto ] || susfs_plan="ref $SUSFS_REF · $susfs_plan"
+            echo "  SUSFS: $susfs_plan"
           fi
-          
-          # Inject susfs_resolved_hash into each device in the matrix
-          susfs_hashes_json=$(jq -n \
-            --arg a12 "${susfs_hashes[android12-5.10]:-unknown}" \
-            --arg a13 "${susfs_hashes[android13-5.15]:-unknown}" \
-            --arg a14 "${susfs_hashes[android14-6.1]:-unknown}" \
-            --arg a15 "${susfs_hashes[android15-6.6]:-unknown}" \
-            --arg a16 "${susfs_hashes[android16-6.12]:-unknown}" \
-            '{
-              "android12-5.10": $a12,
-              "android13-5.15": $a13,
-              "android14-6.1":  $a14,
-              "android15-6.6":  $a15,
-              "android16-6.12": $a16
-            }')
-          
-          echo "$susfs_hashes_json" > susfs_lookup_temp.json
-          merged_matrix=$(echo "$merged_matrix" | jq \
-            --slurpfile hashes_array susfs_lookup_temp.json \
-            '
-              ($hashes_array[0]) as $hashes |
-              [.[] | . + {susfs_resolved_hash: ($hashes["\(.android_version)-\(.kernel_version)"] // "unknown")}]
-            ')
-          
-          rm susfs_lookup_temp.json
+          echo "susfs_plan=$susfs_plan" >> "$GITHUB_OUTPUT"
+          echo "susfs_version=$susfs_version" >> "$GITHUB_OUTPUT"
+
+          if [ "${{ inputs.make_release }}" = "true" ] && [ "$nomount_version" = "unknown" ]; then
+            echo "::error::Could not read NM_MODULE_VERSION from NoMount-Suite@${{ inputs.nomount_ref || 'main' }}. Cannot proceed with release."
+            exit 1
+          fi
+
+          echo "nomount_version=$nomount_version" >> "$GITHUB_OUTPUT"
           
           merged_matrix=$(echo "$merged_matrix" | jq '
             sort_by(
@@ -414,10 +452,9 @@ jobs:
               .model
             )
           ')
-
+          
           echo "$merged_matrix" > final_matrix_temp.json
           
-          # Recalculate wrapped with updated matrix and write output
           wrapped=$(jq --slurp '{ include: .[] }' final_matrix_temp.json)
           echo "matrix=$(echo "$wrapped" | jq -c .)" >> "$GITHUB_OUTPUT"
           rm final_matrix_temp.json
@@ -437,12 +474,10 @@ jobs:
           ksu_ref="${{ fromJSON(steps.set-matrix.outputs.ksu_options_normalized)[0].hash }}"
           
           ksu_display=""
-          if [ "$ksu_type" = "KSUN" ] || [ "$ksu_type" = "KSU" ]; then
-            if [[ "$ksu_ref" =~ ^[0-9a-f]{40}$ ]]; then
-              ksu_display+="📌 \`$ksu_type\`, \`$ksu_ref\`"
-            else
-              ksu_display+="🔀 \`$ksu_type\`, \`$ksu_ref\` (\`${{ steps.set-matrix.outputs.ksu_resolved_hash }}\`)"
-            fi
+          if [[ "$ksu_ref" =~ ^[0-9a-f]{40}$ ]]; then
+            ksu_display+="📌 \`$ksu_type\`, \`$ksu_ref\`"
+          else
+            ksu_display+="🔀 \`$ksu_type\`, \`$ksu_ref\` (\`${{ steps.set-matrix.outputs.ksu_resolved_hash }}\`)"
           fi
           
           build_ts_input="${{ inputs.build_timestamp }}"
@@ -452,80 +487,66 @@ jobs:
             build_ts_display="📌 \`$build_ts_input\`"
           fi
           
+          # Fixes per KMI in the series this run builds against: unique NNNN-CVE-* patches,
+          # plus the 6.12 rtmutex fix that has its own step. Empty on API failure.
+          cve_counts=""; cve_all=""
+          cve_ref="${{ inputs.patches_ref || 'main' }}"
+          cve_kmis=$(gh api "repos/Bouteillepleine/kernel_patches/contents/common/cve?ref=$cve_ref" --jq '.[] | select(.type == "dir") | .name' 2>/dev/null) || cve_kmis=""
+          for k in 5.10 5.15 6.1 6.6 6.12 6.18; do
+            printf '%s\n' "$cve_kmis" | grep -qx "$k" || continue
+            ids=$(gh api "repos/Bouteillepleine/kernel_patches/contents/common/cve/$k?ref=$cve_ref" \
+                  --jq '[.[].name | select(test("^[0-9]{4}-CVE-[0-9]+-[0-9]+(\\.v[0-9]+)?\\.patch$")) | capture("^[0-9]{4}-(?<c>CVE-[0-9]+-[0-9]+)").c] | unique | .[]' 2>/dev/null) || { cve_counts=""; cve_all=""; break; }
+            if [ "$k" = 6.12 ] && gh api "repos/Bouteillepleine/kernel_patches/contents/common/cve/cve-2026-43499-rtmutex-full.patch?ref=$cve_ref" >/dev/null 2>&1; then
+              ids=$(printf '%s\nCVE-2026-43499\n' "$ids" | sort -u)
+            fi
+            n=$(printf '%s\n' "$ids" | grep -c . || true)
+            cve_all=$(printf '%s\n%s\n' "$cve_all" "$ids")
+            cve_counts="${cve_counts:+$cve_counts · }$k: **$n**"
+          done
+          [ -n "$cve_counts" ] && cve_counts="**$(printf '%s\n' "$cve_all" | grep . | sort -u | wc -l) unique** · $cve_counts"
           {
-            cat << 'EOF'
-          ## 🎯 Build Plan
-          
-          **Target:** ${{ inputs.op_model }}  
-          **Devices:** ${{ steps.set-matrix.outputs.count }}  
-          
-          **Configuration:**
-          EOF
-          
-            echo "- KSU Config: $ksu_display"
-            echo "- Build Timestamp: $build_ts_display"
-          
-            cat << 'EOF'
-          - Optimization: ${{ inputs.optimize_level }}
-          - MLGO: ${{ inputs.mlgo }}
-          - Clean Build/No Ccache: ${{ inputs.clean_build && '✅ Yes' || '❌ No' }}
-          - Create Release: ${{ inputs.make_release && '✅ Yes' || '❌ No' }}
-          - Create Debug Artifacts: ${{ inputs.debug && '✅ Yes' || '❌ No' }}
-          - Sync toolchains: ${{ inputs.mirror_toolchains && '✅ Yes' || '❌ No' }}
-          
-          **SUSFS Configuration:**
-          EOF
+            echo "## 🎯 Build Plan"
+            echo ""
+            echo "> **${{ inputs.op_model }}** · **${{ steps.set-matrix.outputs.count }}** device(s) · KSU \`$ksu_type\` · \`${{ inputs.optimize_level }}\`${{ inputs.make_release && ' · 📦 release' || '' }}"
+            echo ""
+            echo "| Setting | Value |"
+            echo "|---------|-------|"
+            echo "| 🎯 Target | \`${{ inputs.op_model }}\` · model \`${{ inputs.op_target_model != '' && inputs.op_target_model || 'all' }}\` · **${{ steps.set-matrix.outputs.count }}** device(s) |"
+            echo "| 🧩 KSU | $ksu_display |"
+            echo "| ⏱️ Timestamp | $build_ts_display |"
+            echo "| ⚙️ Optimization | \`${{ inputs.optimize_level }}\` |"
+            echo "| 🧹 Clean build (no ccache) | ${{ inputs.clean_build && '✅' || '❌' }} |"
+            echo "| 📦 Create release | ${{ inputs.make_release && '✅' || '❌' }} |"
+            echo "| 🔄 Toolchain sync | ${{ (inputs.mirror_toolchains || inputs.make_release) && '✅' || '❌' }}${{ (!inputs.mirror_toolchains && inputs.make_release) && ' · auto for release' || '' }} |"
+            echo "| 🧰 ADIOS | ${{ inputs.enable_adios && '✅ requested · per-device result below' || '❌' }} |"
+            echo "| 🧠 BORE scheduler | ${{ inputs.enable_bore && '✅ requested' || '❌' }}${{ inputs.enable_bore && (inputs.bore_default_on && ' · active at boot' || ' · dormant, /proc/sys/kernel/sched_bore') || '' }}${{ inputs.enable_bore && ' · per-device result below' || '' }} |"
+            echo "| ⚡ Codegen | AutoFDO + MLGO applied automatically wherever the tree ships a profile and the toolchain carries the model |"
+            echo "| 🛡️ CVE backports | ${cve_counts:+$cve_counts · }critical fixes from \`kernel_patches/common/cve/<kmi>\` @ \`${{ inputs.patches_ref || 'main' }}\` · per-device result below |"
+            echo "| 🫥 Hiding stack | NoMount${{ steps.set-matrix.outputs.susfs_plan != 'off' && ' + SUSFS' || '' }} |"
+            echo "| 🧊 Re-Kernel module | ${{ inputs.rekernel_module && '✅ · \`ReKernel_DEVICE_….zip\` per device' || '❌' }} |"
+            echo "| 🐞 Debug artifacts | ${{ inputs.debug && '✅' || '❌' }} |"
+            echo ""
+            echo ""
+            echo "**NoMount (hookless)**: \`Bouteillepleine/NoMount-Suite\`, version \`${{ steps.set-matrix.outputs.nomount_version }}\`"
+            if [ "${{ steps.set-matrix.outputs.susfs_plan }}" != off ]; then
+              echo ""
+              echo "**SUSFS**: \`simonpunk/susfs4ksu\` · "'${{ steps.set-matrix.outputs.susfs_plan }}'
+            fi
+            echo ""
           } >> "$GITHUB_STEP_SUMMARY"
           
-          # Display SUSFS config for each kernel version
-          declare -A susfs_inputs=(
-            ["android12-5.10"]="${{ inputs.android12-5_10_susfs_branch_or_commit }}"
-            ["android13-5.15"]="${{ inputs.android13-5_15_susfs_branch_or_commit }}"
-            ["android14-6.1"]="${{ inputs.android14-6_1_susfs_branch_or_commit }}"
-            ["android15-6.6"]="${{ inputs.android15-6_6_susfs_branch_or_commit }}"
-            ["android16-6.12"]="${{ inputs.android16-6_12_susfs_branch_or_commit }}"
-          )
-          
-          declare -A step_hashes=(
-            ["android12-5.10"]="${{ steps.set-matrix.outputs.susfs_hash_android12_5_10 }}"
-            ["android13-5.15"]="${{ steps.set-matrix.outputs.susfs_hash_android13_5_15 }}"
-            ["android14-6.1"]="${{ steps.set-matrix.outputs.susfs_hash_android14_6_1 }}"
-            ["android15-6.6"]="${{ steps.set-matrix.outputs.susfs_hash_android15_6_6 }}"
-            ["android16-6.12"]="${{ steps.set-matrix.outputs.susfs_hash_android16_6_12 }}"
-          )
-          
-          # Iterate only on the GKI versions present in this run
-          IFS=',' read -ra active_keys_display \
-            <<< "${{ steps.set-matrix.outputs.active_gki_keys }}"
-          
-          for key in "${active_keys_display[@]}"; do
-            value="${susfs_inputs[$key]:-}"
-            fetched_hash="${step_hashes[$key]:-unknown}"
-            
-            if [ -z "$value" ]; then
-              # Auto: no input > hash resolved by ls-remote
-              echo "- $key: 🔄 auto (\`$fetched_hash\`)" >> $GITHUB_STEP_SUMMARY
-            elif [[ "$value" =~ ^[0-9a-f]{40}$ ]]; then
-              # Manual 40-char hash > direct passthrough
-              echo "- $key: 📌 \`$value\`" >> $GITHUB_STEP_SUMMARY
-            else
-              # Branch name > show branch + resolved hash
-              echo "- $key: 🔀 \`$value\` (\`$fetched_hash\`)" >> $GITHUB_STEP_SUMMARY
-            fi
-          done
           
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "> **💡 Note:** Hashes are resolved at run time via API calls before builds start." >> $GITHUB_STEP_SUMMARY
           
-          # Add A restriction note for android-kernel filters
           if [[ "${{ inputs.op_model }}" == android*-*.* ]]; then
             echo "" >> $GITHUB_STEP_SUMMARY
-            echo "> **⚠️ Android-Kernel Filter:** Only A15, A16, and A17 devices will be built for \`${{ inputs.op_model }}\`" >> $GITHUB_STEP_SUMMARY
+            echo "> **⚠️ Android-Kernel Filter:** Only A16 devices will be built for \`${{ inputs.op_model }}\`" >> $GITHUB_STEP_SUMMARY
           fi
 
   mirror_toolchain:
     needs: set-op-model
-    if: ${{ inputs.mirror_toolchains }}
+    if: ${{ inputs.mirror_toolchains || inputs.make_release }}
     uses: ./.github/workflows/mirror-toolchains.yml
     secrets: inherit
 
@@ -533,16 +554,12 @@ jobs:
     name: Prepare ccache binary (download once)
     runs-on: ubuntu-24.04
     steps:
-      # Download the custom ccache binary ONCE for the whole matrix and share it as
-      # an artifact. Previously every parallel matrix job curl'd the same GitHub raw
-      # URL simultaneously, which made GitHub's edge rate-limit / 504 the CI IPs and
-      # fail the whole build (the URL is fine in a browser -- it's the ~30x parallel
-      # hammering that triggers the throttle).
       - name: Download custom ccache once
         run: |
           set -uo pipefail
           echo "::group::Download ccache"
-          url="https://raw.githubusercontent.com/WildKernels/kernel_patches/refs/heads/main/ccache/ccache-x86-64"
+          url="https://raw.githubusercontent.com/Bouteillepleine/kernel_patches/refs/heads/main/ccache/ccache-x86-64"
+          sha="a982760c65a46c54bbe57868fd869ae7ceeeea515a36f83d4dcce145727019c4"
           ok=0
           for attempt in 1 2 3 4 5 6; do
             if curl -LfsS --connect-timeout 30 --max-time 120 -H "User-Agent: Mozilla/5.0" "$url" -o ccache && [ -s ccache ]; then
@@ -551,6 +568,10 @@ jobs:
             echo "attempt $attempt failed (GitHub raw 504/throttle); backing off..."
             sleep $(( attempt * 5 + RANDOM % 6 ))
           done
+          if [ "$ok" = 1 ] && ! echo "$sha  ccache" | sha256sum -c --status -; then
+            echo "::warning::custom ccache sha256 mismatch, expected $sha"
+            ok=0
+          fi
           if [ "$ok" = 1 ]; then
             echo "✅ downloaded ccache once for all matrix jobs"
           else
@@ -573,6 +594,7 @@ jobs:
       !cancelled() &&
       needs.set-op-model.result == 'success' &&
       (needs.mirror_toolchain.result == 'success' || needs.mirror_toolchain.result == 'skipped')
+    timeout-minutes: 90
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -580,7 +602,8 @@ jobs:
     outputs:
       ksun_ver: ${{ steps.build-stat.outputs.ksu_version }}
       ksu_ver: ${{ steps.build-stat.outputs.ksu_version }}
-      mlgo_applied: ${{ steps.build.outputs.mlgo_applied }}
+    env:
+      OP_TOTAL_DEVICES: ${{ needs.set-op-model.outputs.device_count }}
     steps:
       - name: 📥 Checkout Code
         uses: actions/checkout@v6
@@ -595,8 +618,37 @@ jobs:
         run: |
           set -euo pipefail
           echo "::group::Install dependencies"
-          sudo apt-get -o Acquire::Retries=3 update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          APT_OPTS="-o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o DPkg::Lock::Timeout=120"
+          apt_try() {
+            n=0
+            until timeout 300 sudo DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS "$@"; do
+              n=$((n+1))
+              if [ "$n" -ge 3 ]; then
+                echo "::error::apt-get $1 failed after $n attempts"
+                return 1
+              fi
+              echo "apt-get $1 failed or stalled, retry $n/3"
+              sleep 15
+            done
+          }
+          # The runner image ships third-party apt sources (Chrome, Microsoft)
+          # that this build needs nothing from -- every package below is Ubuntu's.
+          # apt-get update fails HARD when any one of them serves an index its own
+          # Release file disagrees with, and that is not transient, so the retry
+          # above cannot clear it: on 2026-09-09 Google published a Chrome index
+          # with a "Hash Sum mismatch" and every one of the 69 device jobs in a
+          # release run died here, before ccache, before the kernel, before KSU.
+          # Match on the host, not the filename: the image uses both .list and
+          # deb822 .sources, and the names have changed before.
+          for _src in /etc/apt/sources.list.d/*; do
+            [ -f "$_src" ] || continue
+            if grep -qE 'dl\.google\.com|packages\.microsoft\.com' "$_src"; then
+              echo "  dropping third-party apt source: $(basename "$_src")"
+              sudo rm -f "$_src"
+            fi
+          done
+          apt_try update -qq
+          apt_try install -y --no-install-recommends \
             git curl ca-certificates build-essential clang lld flex bison \
             libelf-dev libssl-dev libncurses-dev zlib1g-dev liblz4-tool \
             libxml2-utils rsync unzip dwarves file python3 ccache jq bc dos2unix kmod libdw-dev elfutils pigz
@@ -620,8 +672,6 @@ jobs:
             sudo chmod +x /usr/bin/ccache
             echo "✅ installed custom ccache from shared artifact"
           else
-            # prepare_ccache could not fetch it (504/throttle); keep the apt ccache
-            # already installed in 'Install Minimal Dependencies'.
             echo "::warning::shared ccache artifact unavailable; using apt ccache"
           fi
           rm -rf ccache-dl
@@ -648,17 +698,21 @@ jobs:
               "CCACHE_COMPRESSION_LEVEL=3"
               "CCACHE_DIRECT=true"
               "CCACHE_FILE_CLONE=true"
-              "CCACHE_INODE_CACHE=true"
+              "CCACHE_NOINODECACHE=true"
               "CCACHE_IS_KERNEL_COMPILING=true"
               "CCACHE_UMASK=002"
-              "CCACHE_LOGFILE=${CCACHE_LOG}"
-              "CCACHE_SLOPPINESS=file_macro,time_macros,include_file_mtime,include_file_ctime,pch_defines,system_headers,locale"
+              "CCACHE_SLOPPINESS=file_macro,time_macros,pch_defines,system_headers,locale"
             )
             
             for setting in "${SETTINGS[@]}"; do
               export "$setting"
               echo "$setting" >> "$GITHUB_ENV"
             done
+            
+            if [ "${{ inputs.debug }}" == "true" ]; then
+              export "CCACHE_LOGFILE=$CCACHE_LOG"
+              echo "CCACHE_LOGFILE=$CCACHE_LOG" >> "$GITHUB_ENV"
+            fi
             
             if ccache --help 2>&1 | grep -q 'depend_mode'; then
               export CCACHE_DEPEND=true
@@ -686,10 +740,18 @@ jobs:
           op_config_json: ${{ steps.prepare_config.outputs.config_json }}
           ksu_type: ${{ matrix.ksu_type }}
           ksu_branch_or_hash: ${{ matrix.ksu_resolved_hash }}
-          susfs_commit_hash_or_branch: ${{ matrix.susfs_resolved_hash }}
           optimize_level: ${{ inputs.optimize_level }}
-          mlgo: ${{ inputs.mlgo }}
+          enable_mlgo: ${{ inputs.enable_mlgo }}
+          enable_afdo: ${{ inputs.enable_afdo }}
           build_timestamp: ${{ inputs.build_timestamp }}
+          enable_adios: ${{ inputs.enable_adios }}
+          rekernel_module: ${{ inputs.rekernel_module }}
+          enable_bore: ${{ inputs.enable_bore }}
+          bore_default_on: ${{ inputs.bore_default_on }}
+          susfs_ref: ${{ inputs.susfs_ref }}
+          nomount_ref: ${{ inputs.nomount_ref }}
+          patches_ref: ${{ inputs.patches_ref }}
+          spoof_config_gz: ${{ inputs.spoof_config_gz || 'config' }}
           clean: ${{ inputs.clean_build }}
           debug: ${{ inputs.debug }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
@@ -703,9 +765,6 @@ jobs:
           echo "Device: ${{ matrix.model }}"
           echo "OS Version: ${{ matrix.os_version }}"
           echo "Kernel: ${{ matrix.android_version }}-${{ matrix.kernel_version }}"
-          if [ "${{ matrix.susfs }}" = true ]; then
-            echo "SUSFS Hash: ${{ matrix.susfs_resolved_hash }}"
-          fi
           echo "Status: ${{ job.status }}"
           
           if [ "${{ steps.build.outcome }}" = "success" ]; then
@@ -714,19 +773,9 @@ jobs:
             echo ""
             echo "Outputs:"
             echo "  - Kernel: ${{ steps.build.outputs.kernel_version }}"
-            echo "  - Kernel Uname: ${{ steps.build.outputs.kernel_uname }}"
-            if [ "${{ matrix.ksu_type }}" = "KSUN" ]; then
-              echo "  - KSU Next: v${{ steps.build.outputs.ksu_version }}"
-              echo "ksun_ver=${{ steps.build.outputs.ksu_version }}" >> "$GITHUB_OUTPUT"
-              echo "ksu_ver=" >> "$GITHUB_OUTPUT"
-            else
-              echo "  - KSU: v${{ steps.build.outputs.ksu_version }}"
-              echo "ksun_ver=" >> "$GITHUB_OUTPUT"
-              echo "ksu_ver=${{ steps.build.outputs.ksu_version }}" >> "$GITHUB_OUTPUT"
-            fi
-            if [ "${{ matrix.susfs }}" = true ]; then
-              echo "  - SUSFS: ${{ steps.build.outputs.susfs_version }}"
-            fi
+            echo "  - KernelSU Next: v${{ steps.build.outputs.ksu_version }}"
+            echo "ksun_ver=" >> "$GITHUB_OUTPUT"
+            echo "ksu_ver=${{ steps.build.outputs.ksu_version }}" >> "$GITHUB_OUTPUT"
             echo "  - Build time: ${{ steps.build.outputs.build_time }}s"
             
             if [ "${{ inputs.clean_build }}" != "true" ]; then
@@ -755,34 +804,16 @@ jobs:
           **Kernel:** ${{ matrix.android_version }}-${{ matrix.kernel_version }}
           EOF
           
-          if [ "${{ matrix.susfs }}" = true ]; then
-            cat >> $GITHUB_STEP_SUMMARY << EOF
-          **SUSFS Hash:** \`${{ matrix.susfs_resolved_hash }}\`
-          EOF
-          fi
           
           if [ "${{ steps.build.outcome }}" = "success" ]; then
             cat >> $GITHUB_STEP_SUMMARY << EOF
           | Metric | Value |
           |--------|-------|
           | **Kernel** | ${{ steps.build.outputs.kernel_version }} |
-          | **Kernel Uname** | \`${{ steps.build.outputs.kernel_uname }}\` |
           EOF
-            if [ "${{ matrix.ksu_type }}" = "KSUN" ]; then
-              cat >> $GITHUB_STEP_SUMMARY << EOF
-          | **KSU Next** | v${{ steps.build.outputs.ksu_version }} |
+            cat >> $GITHUB_STEP_SUMMARY << EOF
+          | **KernelSU Next** | v${{ steps.build.outputs.ksu_version }} |
           EOF
-            else
-              cat >> $GITHUB_STEP_SUMMARY << EOF
-          | **KSU** | v${{ steps.build.outputs.ksu_version }} |
-          EOF
-            fi
-            
-            if [ "${{ matrix.susfs }}" = true ]; then
-              cat >> $GITHUB_STEP_SUMMARY << EOF
-          | **SUSFS** | ${{ steps.build.outputs.susfs_version }} |
-          EOF
-            fi
           cat >> $GITHUB_STEP_SUMMARY << EOF
           | **Build Time** | ${{ steps.build.outputs.build_time }}s |
           EOF
@@ -797,6 +828,23 @@ jobs:
             if [ -n "${{ steps.build.outputs.warnings }}" ]; then
               echo "| **Warnings** | ${{ steps.build.outputs.warnings }} |" >> $GITHUB_STEP_SUMMARY
             fi
+
+            if [ -n "${{ steps.build.outputs.cve_backports }}" ]; then
+              echo "| **🛡️ CVE backports** | ${{ steps.build.outputs.cve_backports }} |" >> $GITHUB_STEP_SUMMARY
+            fi
+            if [ -n "${{ steps.build.outputs.bore }}" ]; then
+              echo "| **🧠 BORE** | ${{ steps.build.outputs.bore }} |" >> $GITHUB_STEP_SUMMARY
+            fi
+            if [ -n "${{ steps.build.outputs.adios }}" ]; then
+              echo "| **💾 ADIOS** | ${{ steps.build.outputs.adios }} |" >> $GITHUB_STEP_SUMMARY
+            fi
+            kmi="${{ steps.build.outputs.kmi_check || env.KMI_SUMMARY }}"
+            if [ -n "$kmi" ]; then
+              if [[ "$kmi" == "not run"* ]]; then mark="➖"
+              elif [[ "$kmi" == *"· 0 CRC changed"* && ( "$kmi" != *missing* || "$kmi" == *"· 0 missing"* ) ]]; then mark="✅"
+              else mark="❌"; fi
+              echo "| **🧬 KMI check (${{ matrix.model }})** | $mark $kmi |" >> $GITHUB_STEP_SUMMARY
+            fi
             
             cat >> $GITHUB_STEP_SUMMARY << EOF
           
@@ -810,14 +858,12 @@ jobs:
         run: |
           echo "::group::Cleanup"
           
-          # Remove build artifacts but PRESERVE ccache
           sudo rm -rf "$GITHUB_WORKSPACE/out" || true
           sudo rm -rf "$GITHUB_WORKSPACE/build" || true
           sudo rm -rf "$GITHUB_WORKSPACE/kernel/out" || true
           sudo rm -rf "$GITHUB_WORKSPACE/.repo" || true
           sudo rm -rf /tmp/* || true
           
-          # Show ccache stats (don't clear it!)
           if command -v ccache >/dev/null 2>&1; then
             echo ""
             echo "📊 ccache statistics after build:"
@@ -832,6 +878,72 @@ jobs:
           
           echo "::endgroup::"
 
+  build_report:
+    name: 📋 Build report
+    needs: [set-op-model, build]
+    if: always()
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Summarize build results
+        run: |
+          set -uo pipefail
+
+          # One 502 from the jobs API used to fail this job and redden a run whose
+          # kernels and release were all fine: the step runs under `bash -e`, so the
+          # failed command substitution exited before anything was written, and
+          # --paginate means any single page can do it. This job only writes a
+          # summary and gates nothing, so retry, then degrade to a note rather than
+          # reporting a build failure that did not happen.
+          jobs=""
+          got=""
+          for attempt in 1 2 3 4 5; do
+            if jobs="$(gh api --paginate \
+                "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100" \
+                --jq '.jobs[] | select(.name|startswith("build (")) | "\(.conclusion)\t\(.name)"')"; then
+              got=1
+              break
+            fi
+            echo "::warning::jobs API attempt ${attempt} failed"
+            jobs=""
+            if [ "$attempt" -lt 5 ]; then
+              sleep $((attempt * 5))
+            fi
+          done
+
+          if [ -z "$got" ]; then
+            echo "::warning::the jobs API did not answer after 5 attempts; skipping the build report"
+            {
+              echo "## 📋 Build Report"
+              echo ""
+              echo "_The jobs API did not answer, so this report could not be generated._"
+              echo "_Per-device results are on the run's own job list; this step gates nothing._"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          total=$(printf '%s\n' "$jobs" | grep -c . || true)
+          ok=$(printf '%s\n'    "$jobs" | grep -c   '^success' || true)
+          bad=$(printf '%s\n'   "$jobs" | grep -cvE '^success' || true)
+
+          {
+            echo "## 📋 Build Report"
+            echo ""
+            echo "**✅ ${ok} succeeded · ❌ ${bad} failed · ${total} total**"
+            if [ "${bad:-0}" -gt 0 ]; then
+              echo ""
+              echo "### ❌ Failed / cancelled"
+              echo ""
+              echo "| Device | Result |"
+              echo "|--------|--------|"
+              printf '%s\n' "$jobs" | grep -vE '^success' | while IFS=$'\t' read -r concl name; do
+                dev=$(printf '%s' "$name" | sed -E 's/^build \(([^,]+),[^,]+,[^,]+,[^,]+, *([^,]+), *([^,]+), *([^,]+),.*/\1 (\2-\3, \4)/')
+                echo "| \`${dev}\` | ${concl:-unknown} |"
+              done
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
   trigger-release:
     needs: [set-op-model, build]
     runs-on: ubuntu-24.04
@@ -844,8 +956,8 @@ jobs:
       REPO_OWNER: ${{ github.repository_owner }}
       REPO_NAME: ${{ github.event.repository.name }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      SUSFS_BASE_VERSION: ${{ needs.set-op-model.outputs.susfs_base_version }}
-      RELEASE_NAME: 'OP12-SUSFS Kernel for OnePlus 12 (ColorOS 17) - KernelSU Next & SUSFS ${{ needs.set-op-model.outputs.susfs_base_version }}'
+      NOMOUNT_VERSION: ${{ needs.set-op-model.outputs.nomount_version }}
+      RELEASE_NAME: 'KernelSU Next · NMS ${{ needs.set-op-model.outputs.nomount_version }}'
     steps:
       - name: 📥 Checkout code
         uses: actions/checkout@v6
@@ -854,24 +966,34 @@ jobs:
 
       - name: 🏷️ Generate and Create New Tag
         run: |
-          # Only search for tags starting with this SUSFS version
-          LATEST_MATCHING_TAG=$(gh api repos/$REPO_OWNER/$REPO_NAME/tags \
-            --jq "[.[] | select(.name | startswith(\"${SUSFS_BASE_VERSION}-r\"))] \
-                  | sort_by(.name | split(\"-r\")[1] | tonumber) \
-                  | last | .name // empty")
-          
-          if [ -z "$LATEST_MATCHING_TAG" ]; then
-            # No existing release for this version SUSFS → first release
-            NEW_TAG="${SUSFS_BASE_VERSION}-r1"
-          else
-            # Only increment the -r* suffix of the latest release for this version
-            NEW_TAG=$(echo "$LATEST_MATCHING_TAG" | awk -F'-r' '{printf "%s-r%d", $1, $2+1}')
-          fi
-          
-          echo "New tag: $NEW_TAG"
+          TAG_BASE="nm${NOMOUNT_VERSION}"
+
+          # Highest -rN already taken, across BOTH tag refs AND release tag_names
+          # (drafts included), paginated.
+          #
+          # Refs alone were not enough: a DRAFT release owns its tag_name before
+          # the ref exists, so a run reading only refs picked an N a draft already
+          # held and `gh release create` refused it -- measured 2026-09-06, run
+          # 34021057361, which failed with "HTTP 403: Resource not accessible by
+          # integration". That is GitHub's reply when the tag_name is taken, not a
+          # permissions problem: the token had Contents: write throughout.
+          #
+          # --paginate because both endpoints stop at 30 per page. At five tags
+          # that was academic; it stops being academic silently, on whichever
+          # release crosses the boundary.
+          #
+          # TAG_BASE is escaped for sed: it contains dots, and an unescaped
+          # `nm1.30.0` would also match `nm1X30Y0`.
+          TB_RE=$(printf '%s' "$TAG_BASE" | sed 's/[.[\*^$]/\\&/g')
+
+          LATEST_N=$( { gh api --paginate "repos/$REPO_OWNER/$REPO_NAME/tags"     --jq '.[].name'
+                        gh api --paginate "repos/$REPO_OWNER/$REPO_NAME/releases" --jq '.[].tag_name'
+                      } | sed -n "s/^${TB_RE}-r\([0-9][0-9]*\)$/\1/p" | sort -n | tail -1 )
+
+          NEW_TAG="${TAG_BASE}-r$(( ${LATEST_N:-0} + 1 ))"
+
+          echo "New tag: $NEW_TAG (highest existing suffix: ${LATEST_N:-none})"
           echo "NEW_TAG=${NEW_TAG}" >> $GITHUB_ENV
-          git tag $NEW_TAG
-          git push origin $NEW_TAG
 
       - name: 📥 Download Artifacts
         uses: actions/download-artifact@v8
@@ -880,54 +1002,166 @@ jobs:
           merge-multiple: true
           skip-decompress: true
 
-      - name: Download KSUN Manager
-        uses: nullptr-t-oss/composite_actions/fetch_ksu_manager@main
-        if: ${{ fromJSON(needs.set-op-model.outputs.ksu_options_normalized)[0].type == 'KSUN' }}
-        with:
-          ksu-type: ksun
-          dist-dir: ./downloaded-artifacts
-          commit-hash: ${{ needs.set-op-model.outputs.ksu_resolved_hash }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: 📦 Mirror the NoMount Suite add-on into this release
+        shell: bash
+        run: |
+          set -euo pipefail
 
-      - name: Download KSU Manager
-        uses: nullptr-t-oss/composite_actions/fetch_ksu_manager@main
-        if: ${{ fromJSON(needs.set-op-model.outputs.ksu_options_normalized)[0].type == 'KSU' }}
-        with:
-          ksu-type: ksu
-          dist-dir: ./downloaded-artifacts
-          commit-hash: ${{ needs.set-op-model.outputs.ksu_resolved_hash }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+          rm -f ./downloaded-artifacts/ccache-binary.zip
 
-      - name: Generate Device List and Final Release Notes
+          MOD_REPO="Bouteillepleine/NoMount-Suite"
+          MOD_JSON=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/${MOD_REPO}/releases/latest" 2>/dev/null || true)
+          MOD_ASSET=$(printf '%s' "$MOD_JSON" | grep -oE '"name": *"00_NoMount-Module-[^"]+\.zip"' | head -1 | sed 's/.*"\(00_NoMount[^"]*\)"/\1/' || true)
+          MOD_URL=$(printf '%s' "$MOD_JSON" | grep -oE '"browser_download_url": *"[^"]*/00_NoMount-Module-[^"]+\.zip"' | head -1 | sed 's/.*: *"//; s/"$//' || true)
+
+          MOD_MIRRORED=false
+          if [ -n "$MOD_ASSET" ] && [ -n "$MOD_URL" ]; then
+            if curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 15 \
+                 "$MOD_URL" -o "./downloaded-artifacts/${MOD_ASSET}" && \
+               [ -s "./downloaded-artifacts/${MOD_ASSET}" ] && \
+               unzip -tqq "./downloaded-artifacts/${MOD_ASSET}"; then
+              MOD_MIRRORED=true
+              echo "✅ mirrored $MOD_ASSET ($(stat -c%s "./downloaded-artifacts/${MOD_ASSET}") bytes)"
+            else
+              rm -f "./downloaded-artifacts/${MOD_ASSET}"
+              echo "::warning::Could not download ${MOD_ASSET} from ${MOD_REPO}; the release will link the Suite's own page instead."
+            fi
+          fi
+
+          if [ -z "$MOD_ASSET" ]; then
+            MOD_VER=$(curl -fsSL "https://raw.githubusercontent.com/${MOD_REPO}/main/module/module.prop" 2>/dev/null | awk -F= '/^version=/{print $2}' || true)
+            MOD_VER="${MOD_VER:-v1.0.5}"
+            MOD_ASSET="00_NoMount-Module-${MOD_VER}.zip"
+          fi
+          if [ -z "$MOD_URL" ]; then
+            MOD_URL="${{ github.server_url }}/${MOD_REPO}/releases/latest"
+            echo "::warning::Could not read the NoMount Suite asset URL from ${MOD_REPO}; linking the releases page instead."
+          fi
+          MOD_VER=$(printf '%s' "$MOD_ASSET" | sed 's/^00_NoMount-Module-//; s/\.zip$//')
+
+          {
+            echo "MOD_REPO=$MOD_REPO"
+            echo "MOD_ASSET=$MOD_ASSET"
+            echo "MOD_URL=$MOD_URL"
+            echo "MOD_VER=$MOD_VER"
+            echo "MOD_MIRRORED=$MOD_MIRRORED"
+          } >> "$GITHUB_ENV"
+
+      - name: 🔐 Generate Checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if ! compgen -G "./downloaded-artifacts/*.zip" > /dev/null; then
+            echo "::error::No ZIP artifacts found."
+            find ./downloaded-artifacts -maxdepth 2 -type f -print || true
+            exit 1
+          fi
+
+          cd downloaded-artifacts
+          sha256sum *.zip | sort -k2 > ../00_CHECKSUMS.txt
+          cd ..
+
+          echo "Generated 00_CHECKSUMS.txt:"
+          cat 00_CHECKSUMS.txt
+
+      - name: 📥 Generate Downloads Index
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          {
+            echo "# OnePlus 12 Kernel Downloads"
+            echo ""
+            echo "> Select the ZIP matching your exact **device** and **kernel base**."
+            echo ""
+            echo "## Important"
+            echo ""
+            echo "- Flashing the wrong ZIP may cause bootloop."
+            echo "- Back up your current boot/init_boot/vendor_boot before flashing."
+            echo "- Use Kernel Flasher or another trusted flashing method."
+            echo "- If switching from Magisk, APatch, KernelSU, KernelSU Next, or another fork, clean old root leftovers carefully."
+            echo ""
+            echo "## Quick Guide"
+            echo ""
+            echo "| What to check | Example |"
+            echo "|---|---|"
+            echo "| **Device** | \`OP12\`, \`OP13r\`, \`OP-NORD-4\` |"
+            echo "| **Kernel Base** | \`android15-6.6.30\`, \`android14-6.1.75\` |"
+            echo "| **Root Type** | \`KSUN\` |"
+            echo ""
+          } > 00_DOWNLOADS.md
+
+          mapfile -t files < <(find downloaded-artifacts -maxdepth 1 -type f -name "AK3_*.zip" | sort)
+
+          if [ "${#files[@]}" -gt 0 ]; then
+            {
+              echo "## Kernels"
+              echo ""
+              echo "| Device | Kernel | Root | NoMount | Download | SHA256 |"
+              echo "|---|---|---|---|---|---|"
+            } >> 00_DOWNLOADS.md
+
+            for file in "${files[@]}"; do
+              name="$(basename "$file")"
+              zipname="${name%.zip}"
+              rest="${zipname#AK3_}"
+
+              IFS='_' read -ra parts <<< "$rest"
+
+              model="${parts[0]:-unknown}"
+              kernel_version="${parts[1]:-unknown}"
+              ksu_type="${parts[2]:-unknown}"
+              ksu_ver="${parts[3]:-unknown}"
+
+              nm_ver="${NOMOUNT_VERSION:-unknown}"
+
+              sha="$(sha256sum "$file" | awk '{print $1}')"
+              short_sha="${sha:0:12}"
+              asset_url="${{ github.server_url }}/${{ github.repository }}/releases/download/${{ env.NEW_TAG }}/${name}"
+
+              echo "| \`${model}\` | \`${kernel_version}\` | \`${ksu_type}-${ksu_ver}\` | \`${nm_ver}\` | [Download](${asset_url}) | \`${short_sha}...\` |" >> 00_DOWNLOADS.md
+            done
+
+            echo "" >> 00_DOWNLOADS.md
+          fi
+
+          {
+            echo "---"
+            echo ""
+            echo "## Full SHA256 Checksums"
+            echo ""
+            echo "Use \`00_CHECKSUMS.txt\` from this release to verify downloads."
+            echo ""
+            echo '```bash'
+            echo "sha256sum -c 00_CHECKSUMS.txt"
+            echo '```'
+          } >> 00_DOWNLOADS.md
+
+          echo "Generated 00_DOWNLOADS.md:"
+          cat 00_DOWNLOADS.md
+
+      - name: 📝 Generate Device List and Final Release Notes
         id: generate-notes
         run: |
           echo "=== Start building the release notes ==="
-          
-          # Remove ccache-binary artifacts
-          rm -f ./downloaded-artifacts/ccache-binary.zip
-          
-          # Collect build metadata
+
           declare -A device_info
           
           JSON_BUILD_DATA=$(jq -c '.' ./downloaded-artifacts/matrix.json)
           
-          for file in $(find downloaded-artifacts -maxdepth 1 -name "*.zip" -type f | sort); do
+          for file in $(find downloaded-artifacts -maxdepth 1 -name "AK3_*.zip" -type f | sort); do
             if [ -f "$file" ]; then
               zipname=$(basename "$file" .zip)
               rest="${zipname#AK3_}"
               IFS='_' read -ra parts <<< "$rest"
               model="${parts[0]}"
-              os_version="${parts[1]}"
-              kernel_version="${parts[2]}"
-              ksu_type="${parts[3]}"
-              ksu_ver="${parts[4]}"
-              if [ "${parts[5]:-}" = "SuSFS" ]; then
-                susfs_ver="${parts[6]:-unknown}"
-              else
-                susfs_ver="none"
-              fi
-              full_model="${model}_${os_version}_${kernel_version}"
-              device_info["$full_model"]="$model|$os_version|$kernel_version|$ksu_type|$ksu_ver|$susfs_ver|$zipname"
+              kernel_version="${parts[1]}"
+              ksu_type="${parts[2]}"
+              ksu_ver="${parts[3]}"
+              nm_ver="${NOMOUNT_VERSION:-unknown}"
+              full_model="${model}_${kernel_version}"
+              device_info["$full_model"]="$model|$kernel_version|$ksu_type|$ksu_ver|$nm_ver|$zipname"
             fi
           done
           
@@ -936,83 +1170,206 @@ jobs:
           ksu_resolved_hash="${{ needs.set-op-model.outputs.ksu_resolved_hash }}"
           
           OPTIMIZE_LEVEL="${{ inputs.optimize_level }}"
-          # MLGO is only reported when clang actually accepted the flag
-          MLGO_REQUESTED="${{ inputs.mlgo }}"
-          MLGO="${{ needs.build.outputs.mlgo_applied || 'false' }}"
-          if [ "$MLGO" = "true" ]; then
-            MLGO_STATUS="Enabled"
-            MLGO_FEATURE_LINE=$'- **MLGO** - Machine Learning-Guided Optimization (`-mllvm -regalloc-enable-advisor=release`)\n'
-            MLGO_CHANGELOG=" & MLGO"
-          else
-            if [ "$MLGO_REQUESTED" = "true" ]; then
-              MLGO_STATUS="Not applied (compiler does not support MLGO)"
-            else
-              MLGO_STATUS="Disabled"
-            fi
-            MLGO_FEATURE_LINE=""
-            MLGO_CHANGELOG=""
-          fi
           CLEAN_BUILD="${{ inputs.clean_build }}"
           
-          # Hash map for GKI version
-          declare -A susfs_map=(
-            ["android12-5.10"]="${{ needs.set-op-model.outputs.susfs_hash_android12_5_10 }}"
-            ["android13-5.15"]="${{ needs.set-op-model.outputs.susfs_hash_android13_5_15 }}"
-            ["android14-6.1"]="${{ needs.set-op-model.outputs.susfs_hash_android14_6_1 }}"
-            ["android15-6.6"]="${{ needs.set-op-model.outputs.susfs_hash_android15_6_6 }}"
-            ["android16-6.12"]="${{ needs.set-op-model.outputs.susfs_hash_android16_6_12 }}"
-          )
           
-          # List of GKI versions present in this run
-          IFS=',' read -ra active_gki_keys \
-            <<< "${{ needs.set-op-model.outputs.active_gki_keys }}"
           
-          : > device_rows.md
-          declare -A seen_unames=()
-          declare -a uname_list=()
-          uname_suffix_global="OP12-SUSFS"
+          echo "NoMount Suite asset: $MOD_ASSET"
+          echo "NoMount Suite URL:   $MOD_URL"
+          echo "NoMount Suite mirrored into this release: $MOD_MIRRORED"
 
+          if [ "$MOD_MIRRORED" = "true" ]; then
+            MOD_GET="Download \`$MOD_ASSET\` from the **Assets** below (it is the first entry)."
+          else
+            MOD_GET="Download \`$MOD_ASSET\` from the [NoMount Suite release](${MOD_URL})."
+          fi
+
+          if [ "${{ inputs.enable_bore }}" = "true" ]; then
+            if [ "${{ inputs.bore_default_on }}" = "true" ]; then BORE_STATE="compiled in and **active from boot**"; else BORE_STATE="compiled in but **dormant**, enable at \`/proc/sys/kernel/sched_bore\`"; fi
+          else
+            BORE_STATE="not built into this release"
+          fi
+          SUSFS_VER='${{ needs.set-op-model.outputs.susfs_version }}'
+          [[ "$SUSFS_VER" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || SUSFS_VER=""
+          for z in downloaded-artifacts/AK3_*.zip; do
+            [ -z "$SUSFS_VER" ] || break
+            [ -f "$z" ] || continue
+            SUSFS_VER=$(unzip -p "$z" '*_A1[0-9].txt' 2>/dev/null | grep -m1 -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)
+          done
+          RELEASE_TITLE="KernelSU Next · ${SUSFS_VER:+SUSFS $SUSFS_VER · }NMS $NOMOUNT_VERSION"
+          echo "RELEASE_TITLE=$RELEASE_TITLE" >> "$GITHUB_ENV"
+          cat << EOF > release_notes.md
+          # $RELEASE_TITLE
+          
+          **OnePlus kernels with KernelSU Next root, SUSFS, the BORE and ADIOS schedulers, BBRv3 and critical CVE fixes.** For OxygenOS and ColorOS 16 and 17. NoMount is built in too, and stays off unless you install its module.
+          EOF
+
+          cat << EOF > nomount_section.md
+
+          ---
+
+          ## This release is **two** things
+
+          | | Download | Where it's from | How to install |
+          |---|---|---|---|
+          | 1. **Kernel** | \`AK3_<device>_…zip\` (pick yours above) | built by this repo's CI | Kernel Flasher / KernelSU Next Manager |
+          | 2. **NoMount Suite** | \`$MOD_ASSET\` | the separate [NoMount project](${{ github.server_url }}/${MOD_REPO}/releases/latest) | KernelSU Next Manager → Modules → Install from storage |
+
+          > The kernel works on its own, but NoMount is **compiled in and dormant**. Without the **NoMount Suite module** it hides nothing.
+
+          ## Optional: NoMount Suite (needed for hiding)
+
+          After flashing the kernel and rebooting:
+
+          $MOD_GET
+
+          Then: KernelSU Next Manager → **Modules → Install from storage** → select \`$MOD_ASSET\` → **reboot**.
+
+          > _This copy of the Suite is pinned to \`$MOD_VER\` and does not update itself. The [NoMount project's own release](${{ github.server_url }}/${MOD_REPO}/releases/latest) is always current, and once installed the Suite offers its own in-app update._
+          > _One metamodule at a time: remove any existing metamodule and reboot before installing this one._
+          EOF
+
+
+          if compgen -G "downloaded-artifacts/ReKernel_*.zip" > /dev/null; then
+          RK_LIST=$(for z in downloaded-artifacts/ReKernel_*.zip; do echo "- \`$(basename "$z")\`"; done)
+          cat << EOF >> nomount_section.md
+
+          ## Optional: Re-Kernel module
+
+          App freezers (NoActive, Freezeit…) freeze background apps to save battery. [Re-Kernel](https://github.com/Sakion-Team/Re-Kernel) tells them when a frozen app gets a binder call, signal or network packet, so it can be woken briefly instead of hanging. Skip it if you don't use such an app.
+
+          Pick the zip with the **same device name** as your kernel zip. Each one is built for that exact kernel and will not load on another:
+
+          $RK_LIST
+
+          Install: your root manager → **Modules → Install from storage** → reboot.
+          EOF
+          fi
+
+          if [ -n "$SUSFS_VER" ]; then
+          cat << EOF >> features_section.md
+
+          ## SUSFS
+
+          Every kernel above has **SUSFS ${SUSFS_VER}** compiled in, patched from
+          [simonpunk/susfs4ksu](https://gitlab.com/simonpunk/susfs4ksu) at build time.
+          EOF
+          fi
+
+          CVE_TMP=$(mktemp -d)
+          if git clone -q --depth 1 --filter=blob:none --sparse -b "${{ inputs.patches_ref || 'main' }}" \
+               https://github.com/Bouteillepleine/kernel_patches.git "$CVE_TMP/kp" 2>/dev/null &&
+             git -C "$CVE_TMP/kp" sparse-checkout set common/cve experimental >/dev/null 2>&1; then
+            python3 .github/scripts/cve_table.py "$CVE_TMP/kp/common/cve" > "$CVE_TMP/table.md" || : > "$CVE_TMP/table.md"
+          fi
+          if [ -s "$CVE_TMP/table.md" ]; then
+            CVE_COUNT=$(grep -c '^| \[CVE-' "$CVE_TMP/table.md" || true)
+            CVE_PER=$(awk -F'|' '/^\| \[CVE-/{n=split($4,k,"·"); for(i=1;i<=n;i++){gsub(/ /,"",k[i]); c[k[i]]++}} END{split("5.10 5.15 6.1 6.6 6.12 6.18",o," "); for(i=1;i<=6;i++) if(c[o[i]]) printf "%s%s: **%d**", (s++?" · ":""), o[i], c[o[i]]}' "$CVE_TMP/table.md")
+            {
+              echo ""
+              echo "## Security backports"
+              echo ""
+              echo "**${CVE_COUNT}** critical upstream CVE fixes are backported into these kernels (exploited in the wild, app-reachable use-after-free in binder / futex / af_unix / epoll / timers / pipe / memfd, a wacom HID bug reachable through /dev/uhid from adb shell, remote TCP and IP-fragment bugs, or a crafted exFAT drive). Per kernel: ${CVE_PER}. Each device applies only what its tree still lacks; its build log lists the result per CVE."
+              echo ""
+              echo "<details><summary>Show the CVE list</summary>"
+              echo ""
+              cat "$CVE_TMP/table.md"
+              echo ""
+              echo "</details>"
+            } >> features_section.md
+          fi
+
+          ADIOS_VER=$(grep -m1 -ohE 'ADIOS_VERSION "[^"]+"' "$CVE_TMP"/kp/experimental/adios_ioscheduler_6.12.patch 2>/dev/null | cut -d'"' -f2 || true)
+          if [ "${{ inputs.enable_adios }}" = "true" ]; then
+            ADIOS_STATE="**${ADIOS_VER:-built in}**, the default I/O scheduler on every kernel"
+          else
+            ADIOS_STATE="not built into this release"
+          fi
+          if compgen -G "downloaded-artifacts/ReKernel_*.zip" > /dev/null; then
+            RK_STATE="Yes · \`ReKernel_<device>….zip\` per device, see the Re-Kernel section"
+          else
+            RK_STATE="No"
+          fi
+          if [ "${{ inputs.debug }}" = "true" ]; then
+            DBG_STATE="Yes · \`debug_<device>.zip\` per device in the Assets (vmlinux, System.map, Module.symvers)"
+          else
+            DBG_STATE="No"
+          fi
+          RN_TS='${{ inputs.build_timestamp }}'
+          if [ -z "$RN_TS" ]; then RN_TS="auto (build time)"; else RN_TS="\`$RN_TS\`"; fi
+
+          cat << EOF >> features_section.md
+
+          ## Performance and codegen
+
+          | | What it does | Where |
+          |---|---|---|
+          | **AutoFDO** | Profile-guided codegen using Google's own AOSP profile, matched to each kernel sublevel. Hot/cold code is split so the hot path stays in cache. | automatic on targets whose tree ships a profile; off on 6.6 |
+          | **MLGO** | ML-guided register allocation (the AOT eviction model inside AOSP clang). | automatic where the toolchain carries the model |
+          | **BORE** | Burst-Oriented Response Enhancer: the scheduler favours tasks that burn less CPU in a burst, which tends to help interactive work (UI, compositor, games) under load. | $BORE_STATE |
+          | **ADIOS** | Adaptive Deadline I/O Scheduler: predicts each request's device time, keeps reads ahead of background writes and honours I/O priorities. On a OnePlus 15 under background writes, cold app launches were 43% faster than with mq-deadline. | $ADIOS_STATE |
+
+          > AutoFDO and MLGO are pure codegen: no ABI change, no runtime knob. BORE is a scheduler
+          > change. On 6.12 and 6.18 it can be switched at runtime: \`/proc/sys/kernel/sched_bore\` (1 = on,
+          > 0 = off, no reboot), plus the \`sched_burst_*\` knobs beside it. On 5.10, 5.15 and 6.1 it
+          > stays on. Measured **0 CRC drift across 19388
+          > exports**, so no vendor module can fail to load because of it.
+          > ADIOS switches back to mq-deadline at runtime too: write \`mq-deadline\` to
+          > \`/sys/block/<dev>/queue/scheduler\`.
+          EOF
+
+          cat << EOF >> release_notes.md
+
+          ---
+
+          ## Built Devices (${#device_info[@]} total)
+
+          **Feature key:** HMBIRD · NoMount · BBR · BBG · TTL · IP_SET & IPv6 NAT · Unicode Fix · Droidspaces · NTSync · BORE · ADIOS
+
+          > Features differ per device: each row lists what that ZIP has.
+
+          <details>
+          <summary>Expand the full list of ${#device_info[@]} device downloads</summary>
+
+          | Model | Kernel Version | Must match your \`uname -r\` | Features |
+          |-------|----------------|------------------------------|----------|
+          EOF
+          
+          stock_rows=()
+          stock_note_rel=""
           while IFS= read -r full_key; do
             [ -z "$full_key" ] && continue
+            stock_rel="-"
             
-            IFS='|' read -r model os_ver kernel_ver _ _ _ zipfile <<< "${device_info["$full_key"]}"
+            IFS='|' read -r model kernel_ver _ _ _ zipfile <<< "${device_info["$full_key"]}"
             
-            # Use jq to extract feature flags for this model from the JSON matrix.
-            # Reconstruct the original model name (e.g. OP13r-6.1.118) in case the ZIP
-            # had the kernel version suffix stripped for display. Try exact ORIG_MODEL
-            # first, fall back to base MODEL, both filtered by os_version.
-            android_part="${kernel_ver%%-*}"
-            full_kv="${kernel_ver#*-}"
+            full_kv=$(echo "$kernel_ver" | sed 's/^[^-]*-//')
             possible_orig_model="${model}-${full_kv}"
-            feature_flags=$(jq -r --arg MODEL "$model" --arg ORIG_MODEL "$possible_orig_model" --arg OS "$os_ver" '
-              ([ .[] | select(.model == $ORIG_MODEL and .os_version == $OS) ][0]) //
-              ([ .[] | select(.model == $MODEL      and .os_version == $OS) ][0]) |
-              "\(.uname // "OP12-SUSFS")\t\(.hmbird // false)\t\(.susfs // false)\t\(.bbr // false)\t\(.bbr3 // false)\t\(.bbg // false)\t\(.ttl // false)\t\(.ip_set // false)\t\(.unicode // false)\t\(.ds // false)\t\(.ntsync // false)\t\(.sdp900ma // false)"
+            feature_flags=$(jq -r --arg MODEL "$model" --arg ORIG_MODEL "$possible_orig_model" '
+              ([ .[] | select(.model == $ORIG_MODEL) ][0]) //
+              ([ .[] | select(.model == $MODEL) ][0]) |
+              "\(.hmbird // false)\t\(.NMS // false)\t\(.bbr // false)\t\(.bbr3 // false)\t\(.bbg // false)\t\(.ttl // false)\t\(.ip_set // false)\t\(.unicode // false)\t\(.ds // false)\t\(.ntsync // false)\t\(.stock_release // "-")\t\(.covers // "-")\t\(.uname // "")"
             ' <<< "$JSON_BUILD_DATA")
             
             features=()
-            uname_suffix="OP12-SUSFS"
-             # If no match found, skip or handle error
+            covers="-"
             if [[ -z "$feature_flags" ]]; then
               echo "Warning: No JSON entry found for model: $model" >&2
               features_str="N/A"
             else
-              IFS=$'\t' read -r uname_suffix hmbird susfs bbr bbr3 bbg ttl ip_set unicode ds ntsync sdp900ma <<< "$feature_flags"
-              [ -z "$uname_suffix" ] && uname_suffix="OP12-SUSFS"
-              uname_suffix_global="$uname_suffix"
+              IFS=$'\t' read -r hmbird nms bbr bbr3 bbg ttl ip_set unicode ds ntsync stock_rel covers op_uname <<< "$feature_flags"
               
-              # Build features string based on boolean values
               [[ "$hmbird" == "true" ]] && features+=("HMBIRD")
-              [[ "$susfs" == "true" ]] && features+=("ඞ SusFS")
-              [[ "$bbr" == "true" ]] && features+=("BBR")
-              [[ "$bbr3" == "true" ]] && features+=("BBRv3")
+              [[ "$nms" == "true" ]] && features+=("NoMount")
+              { [[ "$bbr" == "true" ]] || [[ "$bbr3" == "true" ]]; } && features+=("BBR")
               [[ "$bbg" == "true" ]] && features+=("BBG")
               [[ "$ttl" == "true" ]] && features+=("TTL")
               [[ "$ip_set" == "true" ]] && features+=("IP_SET & IPv6 NAT")
               [[ "$unicode" == "true" ]] && features+=("Unicode Fix")
               [[ "$ds" == "true" ]] && features+=("Droidspaces")
               [[ "$ntsync" == "true" ]] && features+=("NTSync")
-              [[ "$sdp900ma" == "true" ]] && features+=("Faster SDP Charging")
+              [ "${{ inputs.enable_bore }}" = "true" ] && features+=("BORE")
+              [ "${{ inputs.enable_adios }}" = "true" ] && features+=("ADIOS")
               
               total=${#features[@]}
               if [ $total -eq 0 ]; then
@@ -1036,72 +1393,373 @@ jobs:
                 done
               fi
             fi
-
-            kernel_uname="${full_kv}-${android_part}-${uname_suffix}"
-            if [[ -z "${seen_unames[$kernel_uname]+x}" ]]; then
-              seen_unames["$kernel_uname"]=1
-              uname_list+=("\`$kernel_uname\`")
-            fi
-            
-            if [[ "$os_ver" =~ ^A[0-9]+$ ]]; then
-              os_display_version="Android ${os_ver#A}"
-            else
-              os_display_version=$os_ver
-            fi
             
             download_url="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/${NEW_TAG}/${zipfile}.zip"
             model_link="[$model]($download_url)"
-            printf "| %s | %-10s | %-18s | \`%s\` | %-48s |\n" \
-              "$model_link" "$os_display_version" "$kernel_ver" "$kernel_uname" "$features_str" >> device_rows.md
+            [ "$covers" != "-" ] && model_link+="<br><sub>${covers}</sub>"
+            if [ -n "$op_uname" ]; then
+              banner="${full_kv}-${kernel_ver%%-*}-${op_uname}"
+            else
+              banner="n/a"
+            fi
+            if [ "$stock_rel" != "-" ]; then
+              banner="$stock_rel"
+              stock_rows+=("$model $full_kv")
+              stock_note_rel="$stock_rel"
+            fi
+            printf "| %s | %-16s | \`%s\` | %-48s |\n" \
+              "$model_link" "$kernel_ver" "$banner" "$features_str" >> release_notes.md
           done < <(printf '%s\n' "${!device_info[@]}" | sort)
-
-          if [ ${#uname_list[@]} -gt 0 ]; then
-            kernel_uname_display=$(printf ', %s' "${uname_list[@]}")
-            kernel_uname_display="${kernel_uname_display:2}"
+          
+          if [ ${#device_info[@]} -gt 0 ]; then
+            first_entry=$(printf '%s\n' "${!device_info[@]}" | sort | head -n1)
+            IFS='|' read -r _ _ _ ksu_ver_global _ _ <<< "${device_info["$first_entry"]}"
           else
-            kernel_uname_display='`6.1.157-android14-OP12-SUSFS`'
-          fi
-
-          if [ ${#device_info[@]} -eq 0 ]; then
             echo "::error::No device info found!" >&2
             exit 1
           fi
-          rm -f device_rows.md
+          
+          cat << EOF >> release_notes.md
 
-          cat << EOF > release_notes.md
-          **OnePlus 12 (SM8650)** · ColorOS 17 · Kernel $kernel_uname_display · KernelSU Next + SUSFS $SUSFS_BASE_VERSION
+          </details>
+          EOF
+          if [ ${#stock_rows[@]} -gt 0 ]; then
+            printf '\n> [!NOTE]\n> **%s** show as stock `%s` in `uname -r` and `/proc/version` to preserve Play Integrity. The kernel itself is still the version in the file name.\n' \
+              "$(printf '%s, ' "${stock_rows[@]}" | sed 's/, $//')" "$stock_note_rel" >> release_notes.md
+          fi
+          cat nomount_section.md >> release_notes.md
+          [ ! -f features_section.md ] || cat features_section.md >> release_notes.md
+          cat << EOF >> release_notes.md
+
+          ---
+
+          ## Build Configuration
           
-          ## Changelog
+          | Component | Version/Setting |
+          |-----------|----------------|
+          EOF
+          ksu_display_value() {
+            local input="$1"
+            local resolved="$2"
+            if [[ "$input" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "$input"
+            else
+              echo "$input ($resolved)"
+            fi
+          }
           
-          - Updated SUSFS to $SUSFS_BASE_VERSION.
-          - Improved ccache build system.
-          - Enhanced SUSFS hiding capabilities.
-          - Added IP_SET, IPv6 NAT and TTL support.
-          - Added TMPFS_XATTR and TMPFS_POSIX_ACL support for Mountify.
-          - Compiler optimizations (${{ inputs.optimize_level }}${MLGO_CHANGELOG}).
-          - Additional General Optimisations.
-          - Wild_KSU Manager Support.
-          - Unicode Bypass Fix
-          - Droidspaces Support
-          - NTSync Support
-          - Hide ADB JDWP sockets.
-          - Allow 900 mA instead of 500 mA on (SDP) USB data ports.
+          ksu_display=$(ksu_display_value "$ksu_ref" "$ksu_resolved_hash")
+          cat << EOF >> release_notes.md
+          | **KernelSU Next Branch** | \`$ksu_display\` |
+          | **KernelSU Next Version** | \`$ksu_ver_global\` |
+          EOF
+          cat << EOF >> release_notes.md
+          | **NoMount Version** | \`$NOMOUNT_VERSION\` |
+          | **Optimization Level** | \`$OPTIMIZE_LEVEL\` |
+          | **Clean Build** | $( [ "$CLEAN_BUILD" = "true" ] && echo "Yes (no ccache)" || echo "No (ccache enabled)" ) |
+          | **Compiler** | Clang (version varies by device) |
+          | **Build target** | \`${{ inputs.op_model }}\` · model \`${{ inputs.op_target_model != '' && inputs.op_target_model || 'all' }}\` · ${#device_info[@]} devices |
+          | **Kernel timestamp** | $RN_TS |
+          | **Toolchain sync** | ${{ (inputs.mirror_toolchains || inputs.make_release) && 'Yes' || 'No' }} |
+          | **ADIOS I/O scheduler** | $ADIOS_STATE |
+          | **BORE scheduler** | $BORE_STATE |
+          | **Codegen** | AutoFDO + MLGO wherever the tree ships a profile and the toolchain carries the model |
+          | **CVE backports** | ${CVE_COUNT:-n/a} critical fixes from \`kernel_patches/common/cve\` @ \`${{ inputs.patches_ref || 'main' }}\` |
+          | **KMI check** | every device build compares its exported symbol CRCs with the stock GKI ABI, result in that build's summary |
+          | **Hiding stack** | NoMount $NOMOUNT_VERSION${SUSFS_VER:+ + SUSFS $SUSFS_VER} |
+          | **Re-Kernel module** | $RK_STATE |
+          | **Debug artifacts** | $DBG_STATE |
           
-          Previous releases: [Releases Page](${{ github.server_url }}/${{ github.repository }}/releases)
+          ### NoMount Source
+          
+          | Component | Source |
+          |-----------|--------|
+          | NoMount (hookless) | [\`Bouteillepleine/NoMount-Suite\`](https://github.com/Bouteillepleine/NoMount-Suite) |
           
           ---
           
-          **Credits:** based on [WildKernels/OnePlus_KernelSU_SUSFS](https://github.com/WildKernels/OnePlus_KernelSU_SUSFS) by \`fatalcoder524\` & contributors · KernelSU Next · KernelSU · SUSFS (simonpunk) · AnyKernel3 (osm0sis) · OnePlusOSS
+          ## Features & Capabilities
+          
+          ### Root Management
+          EOF
+          cat << EOF >> release_notes.md
+          - **KernelSU Next** - Kernel-level root solution
+          EOF
+          cat << EOF >> release_notes.md
+          - **NoMount $NOMOUNT_VERSION** - Mountless (hookless VFS) root hiding
+          EOF
+          if [[ "${ksu_ver_global:-0}" =~ ^[0-9]+$ ]] && [ "$ksu_ver_global" -lt 12884 ]; then
+            cat << EOF >> release_notes.md
+          - **Manual Hooks** - scope_min_manual_hooks_v1.4 for better compatibility
+          EOF
+          fi
+          cat << EOF >> release_notes.md
+          ### Hiding & Security
+          - **NoMount (hookless VFS redirection)**: modules served with **no mounts**, so there's no overlay/bind mount for a detector to find (`CONFIG_NOMOUNT=y`).
+          - Ptrace-leak fix (kernels < 5.16), Unicode path fix.
+          
+          ### Performance & Networking
+          - BBR, CAKE/PIE qdiscs, WireGuard, IP Set, IPv6 NAT, TTL.
+          - ADIOS I/O scheduler (default) and BORE CPU scheduler.
+          - LTO + ccache builds, general memory/I/O/scheduler tuning.
+          
+          ### System
+          - HMBIRD on the 6.6 builds, TMPFS xattr and ACL.
+          
+          ---
+          
+          ## Manager Applications
+          
+          ### Official Manager
+          EOF
+          cat << EOF >> release_notes.md
+          - **KernelSU Next Manager**: two APKs are attached to this release, install **one**:
+            - \`KernelSU_Next_*_<build>-release.apk\`, the plain package
+            - \`KernelSU_Next_*-spoofed_<build>-release.apk\`, the same app under a randomised package
+              name, so a scan of installed packages does not find a known root manager
+            The number in the APK name is the manager build and it equals the driver version in
+            Build Configuration above. They are attached only when they match.
+            → [GitHub Release](https://github.com/KernelSU-Next/KernelSU-Next/releases)
+          > **Warning: Do not let the manager update itself past this kernel.** The version number does not pin the uapi: a manager and a driver can both report the same version and still disagree, which the manager reports as *"Manager uapi version (N) and driver uapi version (M) mismatch"* and root management stops working. Install the APK from **this** release's Assets, and reflash a matching kernel before taking a newer one.
+          EOF
+          cat << EOF >> release_notes.md
+          ### Recommended Flasher
+          - **Kernel Flasher** (Required for flashing AnyKernel3 zips and backups and OTA)  
+            → [GitHub Release](https://github.com/fatalcoder524/KernelFlasher/releases)
+          
+          ---
+          
+          ## Installation Instructions
+          
+          ### Prerequisites
+          - Unlocked bootloader.
+          - Backup your current boot image.
+          - Have root access using Magisk / KernelSU / APatch (any fork).
+          
+          ### Via Kernel Flasher
+          1. Download the correct AnyKernel3 ZIP for your device.
+          2. Flash the ZIP to the active slot using Kernel Flasher.
+          3. Install the KernelSU Next Manager APK from this release's Assets - plain or spoofed, one of the two.
+          4. Open the KernelSU Next app.
+          5. In **KernelSU Next Manager**, install the **NoMount Suite** module (Modules → Install from storage → the NoMount Suite ZIP from this release). Remove any existing metamodule and reboot first if you have one.
+          6. Reboot the device.
+
+          > **NoMount is built into the kernel** and driven by the **NoMount Suite** metamodule (included in this release). Flash the kernel ZIP, flash NoMount Suite, then reboot. Hiding is served **mountlessly**, with no overlay mounts.
+
+          ---
+          
+          ## Changelog
+
+          See the [Releases page](${{ github.server_url }}/${{ github.repository }}/releases) for the full history.
+          
+          ---
+          
+          ## Credits
+          
+          **KernelSU Next Team**, **NoMount** (Bouteillepleine & Contributors, on maxsteeel's original), **WildKernels**, **OnePlus** (kernel source), and community testers.
+          
           EOF
           
+          cat << EOF >> release_notes.md
+
+          ---
+          <sub>Build: $(date -u '+%Y-%m-%d %H:%M UTC') · run \`${{ github.run_id }}\` · [workflow log](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})</sub>
+          EOF
+          if [ -s .github/release-changelog.md ]; then
+            awk -v f=.github/release-changelog.md '!d && /^---$/ { print "## What changed"; print ""; while ((getline l < f) > 0) print l; print ""; d = 1 } { print }' release_notes.md > release_notes.tmp
+            mv release_notes.tmp release_notes.md
+          fi
           echo "--- Final Release Notes ---"
           cat release_notes.md
 
+      - name: 📥 Fetch KernelSU Next manager APKs
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KSU_REF: ${{ fromJSON(needs.set-op-model.outputs.ksu_options_normalized)[0].hash }}
+          KSU_SHA: ${{ needs.set-op-model.outputs.ksu_resolved_hash }}
+        run: |
+          set -euo pipefail
+          # Both managers ride along with every release, built from the same KSU ref the
+          # kernels were. Upstream publishes the per-build pair only as Actions artifacts
+          # and a GITHUB_TOKEN cannot read another repo's artifacts, so nightly.link
+          # (which proxies public artifacts unauthenticated) is the only route to them.
+          # Nothing is trusted on that basis: every APK must carry the signing
+          # certificate of the official release asset, fetched straight from github.com,
+          # which is the certificate the kernel itself checks in manager/apk_sign.c. A
+          # tampered APK cannot be attached, and could not act as the manager anyway.
+          rm -rf managers mgr-work
+          mkdir -p managers mgr-work/apk
+
+          # The manager and the driver must be the same build. A newer kernel with an
+          # older manager is the "Manager uapi version (N) and driver uapi version (M)
+          # mismatch" this release's own notes warn about, so ship nothing rather than a
+          # wrong pair. needs.build.outputs.ksu_ver is always empty (the job maps
+          # steps.build-stat.outputs.ksu_version while the step writes ksu_ver), and an
+          # empty value used to skip the check entirely and let a manager 9 builds behind
+          # the driver ship - measured on a full release. Read the number from the AK3
+          # zips this release actually carries instead. The build is NOT the last
+          # underscore-separated field: _NMS_<version> follows it, so a trailing-field
+          # match silently returns the whole filename and every comparison below then
+          # fails. Match with -n/p so an unparsed name yields nothing and is caught here.
+          mapfile -t driver_builds < <(find ./downloaded-artifacts -maxdepth 1 \
+            -name 'AK3_*.zip' -type f -printf '%f\n' \
+            | sed -nE 's/^AK3_.*_([0-9]+)(_NMS_[0-9][0-9.]*)?\.zip$/\1/p' | sort -u)
+          if [ "${#driver_builds[@]}" -ne 1 ]; then
+            echo "::warning::could not determine which driver build this release carries (parsed: ${driver_builds[*]:-none}) - not attaching any manager APK."
+            exit 0
+          fi
+          DRIVER_VER="${driver_builds[0]}"
+          echo "driver build $DRIVER_VER, KSU ${KSU_REF:-?} = ${KSU_SHA:0:8}"
+
+          # Every api.github.com read here carries the token. Unauthenticated it is 60
+          # requests per hour per IP, shared across the whole runner pool, so this
+          # answers 403 at random -- measured on nm1.36.0-r2, where it emptied
+          # REF_SIGNER and shipped 83 kernels with no manager APK. The asset download
+          # below stays anonymous: the header breaks the redirect into the object store.
+          REF_SIGNER=""
+          if REF_URL=$(curl -fsSL --retry 3 --retry-delay 5 --retry-connrefused \
+                --retry-all-errors -H "Authorization: Bearer $GH_TOKEN" \
+                "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases/latest" \
+                | jq -r '[.assets[].browser_download_url | select(endswith("-release.apk"))
+                          | select(contains("-spoofed_") | not)] | .[0] // empty') \
+             && [ -n "$REF_URL" ] \
+             && curl -fsSL --retry 3 --retry-delay 5 --retry-connrefused \
+                  -o mgr-work/reference.apk "$REF_URL"; then
+            REF_SIGNER=$(python3 .github/scripts/apk_signer_digest.py mgr-work/reference.apk | cut -d' ' -f1)
+            echo "reference signer from $(basename "$REF_URL"): $REF_SIGNER"
+          fi
+          if [ -z "$REF_SIGNER" ]; then
+            echo "::warning::could not read the signing certificate of the official manager - not attaching any manager APK."
+            exit 0
+          fi
+
+          validate_pair() {
+            local dir="$1" plain=0 spoofed=0 apk base build sha
+            for apk in "$dir"/*.apk; do
+              [ -f "$apk" ] || continue
+              base=$(basename "$apk")
+              build=$(printf '%s' "$base" | sed -nE 's/.*_([0-9]+)-release\.apk$/\1/p')
+              if [ "$build" != "$DRIVER_VER" ]; then
+                echo "  x $base is build ${build:-?}, driver is $DRIVER_VER"
+                return 1
+              fi
+              # git describe puts the commit in the version name, so the pair can be tied
+              # to the commit the kernels were built from and not just to a number.
+              sha=$(printf '%s' "$base" | sed -nE 's/.*-g([0-9a-f]+)[-_].*/\1/p')
+              if [ -n "$sha" ] && [ -n "$KSU_SHA" ] && [ "${KSU_SHA#"$sha"}" = "$KSU_SHA" ]; then
+                echo "  x $base was built from $sha, the kernels from ${KSU_SHA:0:8}"
+                return 1
+              fi
+              if ! python3 .github/scripts/apk_signer_digest.py "$apk" "$REF_SIGNER"; then
+                echo "  x $base is not signed by the official manager certificate"
+                return 1
+              fi
+              case "$base" in
+                *-spoofed_*) spoofed=$((spoofed + 1)) ;;
+                *) plain=$((plain + 1)) ;;
+              esac
+              echo "  ok $base"
+            done
+            [ "$plain" -ge 1 ] && [ "$spoofed" -ge 1 ]
+          }
+
+          fresh_workdir() {
+            rm -rf mgr-work/apk
+            mkdir -p mgr-work/apk
+          }
+
+          # The run that built exactly KSU_SHA, so a dev branch that moved on during our build cannot hand
+          # back a newer manager. Listing runs of a public repo works with this workflow's token; the
+          # artifacts themselves still come through nightly.link.
+          from_upstream_run() {
+            local run a
+            [ -n "${KSU_SHA:-}" ] || return 1
+            run=$(curl -fsSL --retry 3 --retry-delay 5 --retry-connrefused --retry-all-errors \
+                    -H "Authorization: Bearer $GH_TOKEN" \
+                    "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/actions/workflows/build-manager-ci.yml/runs?head_sha=$KSU_SHA&per_page=20" \
+                  | jq -r '[.workflow_runs[] | select(.conclusion == "success")][0].id // empty') || return 1
+            [ -n "$run" ] || { echo "  no successful build-manager-ci run for ${KSU_SHA:0:8}"; return 1; }
+            echo "  build-manager-ci run $run built ${KSU_SHA:0:8}"
+            for a in manager manager-spoofed; do
+              curl -fsSL --retry 3 --retry-delay 5 --retry-connrefused --retry-all-errors -o "mgr-work/$a.zip" \
+                "https://nightly.link/KernelSU-Next/KernelSU-Next/actions/runs/$run/$a.zip" || return 1
+              unzip -oqq "mgr-work/$a.zip" -d mgr-work/apk || return 1
+            done
+          }
+
+          from_nightly_link() {
+            local a
+            [ -n "${KSU_REF:-}" ] || return 1
+            for a in manager manager-spoofed; do
+              curl -fsSL --retry 3 --retry-delay 5 --retry-connrefused -o "mgr-work/$a.zip" \
+                "https://nightly.link/KernelSU-Next/KernelSU-Next/workflows/build-manager-ci/$KSU_REF/$a.zip" \
+                || return 1
+              unzip -oqq "mgr-work/$a.zip" -d mgr-work/apk || return 1
+            done
+          }
+
+          from_upstream_release() {
+            local url
+            [ -n "${KSU_REF:-}" ] || return 1
+            curl -fsSL --retry 3 --retry-delay 5 --retry-connrefused \
+              --retry-all-errors -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases/tags/$KSU_REF" \
+              > mgr-work/release.json 2>/dev/null || return 1
+            for url in $(jq -r '[.assets[].browser_download_url
+                                 | select(endswith("-release.apk"))] | .[]' mgr-work/release.json); do
+              curl -fsSL --retry 3 --retry-delay 5 --retry-connrefused \
+                -o "mgr-work/apk/$(basename "$url")" "$url" || return 1
+            done
+          }
+
+          from_mirror() {
+            gh release download "manager-$DRIVER_VER" --repo "${{ github.repository }}" \
+              --pattern '*.apk' --dir mgr-work/apk 2>/dev/null
+          }
+
+          ok=false
+          for source in from_upstream_run from_nightly_link from_upstream_release from_mirror; do
+            echo "::group::$source"
+            fresh_workdir
+            if "$source"; then
+              if validate_pair mgr-work/apk; then
+                ok=true
+                echo "::endgroup::"
+                break
+              fi
+            else
+              echo "  nothing to take from this source"
+            fi
+            echo "::endgroup::"
+          done
+
+          if [ "$ok" != true ]; then
+            echo "::warning::no manager pair matching driver build $DRIVER_VER - shipping without the manager APKs. Cut a manager-$DRIVER_VER release, or rerun once upstream's build-manager-ci has caught up with ${KSU_REF:-the pinned ref}."
+            exit 0
+          fi
+          mv mgr-work/apk/*.apk managers/
+          ls -la managers
+
       - name: 🚀 Create GitHub Release
         run: |
+          # Target the commit that was built, but only while it is still the branch tip.
+          # Creating a tag whose .github/workflows/ differs from the current ones needs the
+          # Workflows permission, which GITHUB_TOKEN can never be granted - GitHub answers
+          # "403 Resource not accessible by integration", which reads like a permissions
+          # problem and is really "this ref would change a workflow file". That happens
+          # whenever a workflow edit lands while a build is running. Fall back to the branch,
+          # whose tip is by definition current, instead of losing the whole release.
+          TARGET="${{ github.sha }}"
+          HEAD_SHA=$(gh api "repos/${{ github.repository }}/commits/${{ github.ref_name }}" --jq .sha 2>/dev/null || true)
+          if [ -n "$HEAD_SHA" ] && [ "$HEAD_SHA" != "${{ github.sha }}" ]; then
+            echo "::warning::${{ github.ref_name }} moved to ${HEAD_SHA} since this run started; tagging the branch instead of ${{ github.sha }}."
+            TARGET="${{ github.ref_name }}"
+          fi
           gh release create "${{ env.NEW_TAG }}" \
             --repo "${{ env.REPO_OWNER }}/${{ env.REPO_NAME }}" \
-            --title "${{ env.RELEASE_NAME }}" \
+            --target "$TARGET" \
+            --title "${RELEASE_TITLE:-$RELEASE_NAME}" \
             --notes-file release_notes.md \
             --draft
 
@@ -1113,11 +1771,16 @@ jobs:
               gh release upload "${{ env.NEW_TAG }}" "$file" --clobber
             fi
           done
-
-          for file in ./downloaded-artifacts/*.apk; do
-            if [ -f "$file" ]; then
-              echo "Uploading $file..."
-              gh release upload "${{ env.NEW_TAG }}" "$file" --clobber
+          for apk in ./managers/*.apk; do
+            if [ -f "$apk" ]; then
+              echo "Uploading $apk..."
+              gh release upload "${{ env.NEW_TAG }}" "$apk" --clobber
+            fi
+          done
+          for meta in 00_CHECKSUMS.txt 00_DOWNLOADS.md; do
+            if [ -f "$meta" ]; then
+              echo "Uploading $meta..."
+              gh release upload "${{ env.NEW_TAG }}" "$meta" --clobber
             fi
           done
 
@@ -1131,7 +1794,7 @@ jobs:
           ## 🎉 Release Created Successfully
           
           **Tag:** [\`${{ env.NEW_TAG }}\`](${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ env.NEW_TAG }})  
-          **Kernels:** $(find ./downloaded-artifacts -maxdepth 1 -name "*.zip" -type f | wc -l)
+          **Kernels:** $(find ./downloaded-artifacts -maxdepth 1 -name "AK3_*.zip" -type f | wc -l)
           
           ### 📦 Assets
           EOF
