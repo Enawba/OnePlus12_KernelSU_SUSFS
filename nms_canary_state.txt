@@ -1,0 +1,7 @@
+KernelSU-Next/KernelSU-Next dev 8d5f83e6ec4edc1315d84340afe5c34d801cf0f6 (KSUN root impl)
+ShirkNeko/SukiSU-Ultra main 1439545f12bffe0263690ba862139b70ee5f20cf (SukiSU root impl)
+Baka-SU/BakaSU main ee6f4c6d95aceb355856382e933b796e32df47d1 (BakaSU root impl)
+WildKernels/kernel_patches main 70c394f16d82b0f85a4f07617630d82dde6d203c (hooks + susfs, UNPINNED)
+Bouteillepleine/kernel_patches main e1848f7c403ca9dcc36a12c70ebb14b3a133d16e (our _ghost/_pathhide/_hook)
+Bouteillepleine/NoMount-Suite main 474c82eaeca922a89e08fd809aa8a63e51c1bfb5 (Prism engine src)
+vc-teahouse/Baseband-guard main 48d9fdea643bcb41d204541400e9d8656b97a54f (baseband guard)
