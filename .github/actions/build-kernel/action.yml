@@ -76,6 +76,16 @@ inputs:
     required: false
     type: string
     default: main
+  enable_vpnhide:
+    description: 'Patch the VPNHide in-tree backend (CONFIG_VPNHIDE) into this build. Off by default. A device config key "vpnhide": true turns it on for that device without ticking this.'
+    required: false
+    type: boolean
+    default: false
+  vpnhide_ref:
+    description: 'soranerai/vpnhide_next_backend ref to patch the in-tree VPNHide backend from (default main; or sha resolved from .github/pins.json).'
+    required: false
+    type: string
+    default: main
   patches_ref:
     description: 'kernel_patches branch/ref to source the _ghost/_hook/_pathhide cloaks and the apply script from (default main; set a test branch to validate before merge)'
     required: false
@@ -210,6 +220,7 @@ runs:
         ds="$OP_DS"
         ntsync="$OP_NTSYNC"
         sdp900ma="${OP_SDP900MA:-false}"
+        usbadb_gate="${OP_USBADB_GATE:-false}"
         blacklist_modules="$OP_BLACKLIST_MODULES"
         optimize='${{ inputs.optimize_level }}'
         mlgo='${{ inputs.enable_mlgo }}'
@@ -362,6 +373,10 @@ runs:
 
         if [[ "$sdp900ma" != "true" && "$sdp900ma" != "false" ]]; then
           errors+=("Input 'sdp900ma' contains invalid characters. Allowed: 'true' or 'false'. Got: '$sdp900ma'")
+        fi
+
+        if [[ "$usbadb_gate" != "true" && "$usbadb_gate" != "false" ]]; then
+          errors+=("Input 'usbadb_gate' contains invalid characters. Allowed: 'true' or 'false'. Got: '$usbadb_gate'")
         fi
         
         case "$optimize" in
@@ -1655,6 +1670,24 @@ runs:
         python3 "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/fix_ksu_app_profile_seccomp.py" "$KSU_FOLDER"
         echo "::endgroup::"
 
+    - name: Apply VPNHide
+      if: ${{ env.OP_VPNHIDE == 'true' || inputs.enable_vpnhide == true || inputs.enable_vpnhide == 'true' }}
+      shell: bash
+      env:
+        VPNHIDE_REF: ${{ inputs.vpnhide_ref }}
+        ANDROID_VERSION: ${{ env.OP_ANDROID_VERSION }}
+        KERNEL_VER: ${{ env.OP_KERNEL_VERSION }}
+      run: |
+        set -euo pipefail
+        echo "::group::Apply VPNHide"
+        echo "VPNHIDE_ON=true" >> "$GITHUB_ENV"
+        bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/apply_vpnhide.sh" apply
+        bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/apply_vpnhide.sh" record-version
+        if [ "${OP_NMS}" = true ]; then
+          bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/apply_nomount_stack.sh" verify
+        fi
+        echo "::endgroup::"
+
     - name: Add BBG
       if: ${{ env.OP_BBG == 'true' }}
       shell: bash
@@ -1733,6 +1766,37 @@ runs:
         cd "$COMMON_KERNEL_FOLDER"
         patch -p1 < "$KERNEL_PATCHES_FOLDER/oneplus/0001-misc-oplus-sdp-900ma.patch"
         echo "✅ Faster SDP Charging support patch applied"
+        echo "::endgroup::"
+
+    - name: Add USB based ADB gating support
+      if: ${{ env.OP_USBADB_GATE == 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Add USB based ADB gating support"
+        cd "$COMMON_KERNEL_FOLDER"
+
+        chmod +x "$KERNEL_PATCHES_FOLDER/common/usbadb-gate/patches/apply.sh"
+        "$KERNEL_PATCHES_FOLDER/common/usbadb-gate/patches/apply.sh" "$COMMON_KERNEL_FOLDER" "$KSU_FOLDER"
+
+        cat >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig" <<EOF
+        CONFIG_USBADB_GATE=y
+        EOF
+
+        case "$OP_BRANCH" in
+          wild/sm*)
+            printf 'CONFIG_USBADB_GATE_UDC_STATE="%s"\n' \
+                "/sys/class/udc/a600000.dwc3/state" \
+                >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+          ;;
+          *)
+            printf 'CONFIG_USBADB_GATE_UDC_STATE="%s"\n' \
+                "/sys/class/udc/11200000.usb/state" \
+                >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+          ;;
+        esac
+
+        echo "✅ USB based ADB gating support patch applied"
         echo "::endgroup::"
 
     - name: Apply Optimisation Patches
@@ -2085,12 +2149,20 @@ runs:
         
         cat >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig" <<EOF
         CONFIG_SYSVIPC=y
-        CONFIG_DEVTMPFS=y
-        CONFIG_PID_NS=y
         CONFIG_POSIX_MQUEUE=y
-        CONFIG_NETFILTER_XT_TARGET_REJECT=y
+        CONFIG_IPC_NS=y
+        CONFIG_PID_NS=y
+        CONFIG_DEVTMPFS=y
+        CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
+        CONFIG_IP6_NF_NAT=y
+        CONFIG_IP6_NF_TARGET_MASQUERADE=y
+        CONFIG_MACVLAN=y
+        CONFIG_IP_NF_TARGET_REJECT=y
+        CONFIG_IP6_NF_TARGET_REJECT=y
         CONFIG_NETFILTER_XT_TARGET_LOG=y
         CONFIG_NETFILTER_XT_MATCH_RECENT=y
+        CONFIG_TMPFS_POSIX_ACL=y
+        CONFIG_TMPFS_XATTR=y
         EOF
         
         if [ "${{ env.OP_RUST_BUILD }}" = "true" ]; then
@@ -3143,6 +3215,11 @@ runs:
 
         if [ "$OP_NMS" = true ]; then
           bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/apply_nomount_stack.sh" assert-config
+        fi
+
+        if [ "${VPNHIDE_ON:-false}" = true ]; then
+          KERNEL_CONFIG_FILE="$OUT/.config" \
+            bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/apply_vpnhide.sh" assert-config
         fi
         
         KCFLAGS="$KCFLAGS -Wno-error -pipe ${KCFLAGS_EXTRA}"
