@@ -3679,7 +3679,37 @@ runs:
         cd "$AK3_FOLDER"
         
         sed -i 's/do.check_boot_version=.*/do.check_boot_version=1/' anykernel.sh
-        
+
+        # Rebrand the AnyKernel3 installer (replace upstream banner, kernel.string and footer)
+        REPO_URL="${{ github.server_url }}/${{ github.repository }}"
+        cat > banner <<'EOF'
+        ╔══════════════════════════════════════════╗
+        ║     ___  ____  _ ____                    ║
+        ║    / _ \|  _ \/ |___ \                   ║
+        ║   | | | | |_) | | __) |  SUSFS · NMS     ║
+        ║   | |_| |  __/| |/ __/   KernelSU Next   ║
+        ║    \___/|_|   |_|_____|                  ║
+        ╚══════════════════════════════════════════╝
+        EOF
+        sed -i "s|^kernel.string=.*|kernel.string=OP12-SUSFS Kernel by ${{ github.repository_owner }}|" anykernel.sh
+        sed -i 's/Wild Kernels Supported:/GKI Kernel Supported:/' anykernel.sh
+        sed -i '/^ui_print " "$/,$d' anykernel.sh
+        {
+          echo 'ui_print " "'
+          echo "ui_print \"OP12-SUSFS Kernel ${KERNEL_FULL_VER:-}\""
+          echo "ui_print \"${{ inputs.ksu_type }} ${KSUVER:-unknown} | SUSFS ${SUSVER:-n/a} | NMS ${NMVER:-n/a}\""
+          echo 'ui_print " "'
+          echo 'ui_print "GitHub Repository:"'
+          echo "ui_print \"$REPO_URL\""
+          echo 'ui_print " "'
+          echo 'ui_print "Thank you for using OP12-SUSFS Kernel!"'
+          echo 'ui_print " "'
+        } >> anykernel.sh
+        if grep -qiE "wild ?kernels|thewildjames|t\.me/wild" anykernel.sh banner; then
+          echo "::error::Upstream AnyKernel3 branding still present after rebrand"
+          grep -niE "wild ?kernels|thewildjames|t\.me/wild" anykernel.sh banner
+          exit 1
+        fi
         
         ZIP_MODEL=$(echo "$OP_MODEL" | sed 's/-[0-9]\+\.[0-9]\+\.[0-9]\+$//')
         # The engine version belongs in the FILENAME, not only in the build
